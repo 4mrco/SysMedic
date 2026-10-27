@@ -1,0 +1,32 @@
+# SysMedic — .gitignore for GitHub release
+# Keeps the repository clean, legal (no proprietary binaries), and under 1 MB.
+
+# Linux AppImages & Static Binaries (downloaded via bootstrap.sh)
+Tools-Linux/tools/CPU-X/*.AppImage
+Tools-Linux/tools/KDiskMark/*.AppImage
+Tools-Linux/tools/SmartCtl/smartctl
+Tools-Linux/tools/ncdu/ncdu
+/AppDir/
+/squashfs-root/
+
+# Windows Binaries & Commercial Software (downloaded/reused via bootstrap)
+Tools/*
+!Tools/README.txt
+*.exe
+*.dll
+*.sys
+
+# Generated Reports
+Laudos/*
+!Laudos/README.md
+
+# Python & Temporary Files
+__pycache__/
+*.pyc
+*.pyo
+.openclaude/
+*.tmp
+.pendrive_tools_cache/
+
+# Internal Project State (Agent SSoT)
+PROJECT_STATE.md

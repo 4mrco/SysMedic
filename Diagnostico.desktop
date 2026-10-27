@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SysMedic — Diagnóstico de Hardware (Linux)
+Comment=Iniciar toolkit de diagnóstico SysMedic
+Exec=bash -c 'DIR="$(dirname "%k")"; cd "$DIR" && bash menu.sh'
+Icon=utilities-system-monitor
+Terminal=true
+Categories=System;Utility;
+StartupNotify=true
