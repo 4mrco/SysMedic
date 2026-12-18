@@ -94,16 +94,34 @@ start "" "%BASE%\Tools\HWMonitor\HWMonitor.exe"
 goto MENU
 
 :DISKINFO
-if not exist "%BASE%\Tools\DiskInfo64.exe" (
+set "CDI_DIR="
+set "CDI_EXE="
+if exist "%BASE%\Tools\CrystalDiskInfo\DiskInfo64.exe" (
+  set "CDI_DIR=%BASE%\Tools\CrystalDiskInfo"
+  set "CDI_EXE=%BASE%\Tools\CrystalDiskInfo\DiskInfo64.exe"
+) else if exist "%BASE%\Tools\DiskInfo64.exe" (
+  set "CDI_DIR=%BASE%\Tools"
+  set "CDI_EXE=%BASE%\Tools\DiskInfo64.exe"
+)
+if not defined CDI_EXE (
   echo.
-  echo   [AVISO] CrystalDiskInfo nao encontrado em: Tools\DiskInfo64.exe
-  echo   Consulte Tools\README.txt ou execute o Bootstrapper (Opcao 13).
+  echo   [AVISO] CrystalDiskInfo nao encontrado em: Tools\CrystalDiskInfo\DiskInfo64.exe
+  echo   Consulte Tools\README.txt ou execute o Bootstrapper ^(Opcao 13^).
+  echo.
+  pause
+  goto MENU
+)
+if not exist "%CDI_DIR%\CdiResource" (
+  echo.
+  echo   [ERRO] Pasta CdiResource nao encontrada em: %CDI_DIR%\CdiResource
+  echo   O CrystalDiskInfo exige a pasta CdiResource ^(HTML/temas/idiomas^) junto ao DiskInfo64.exe.
+  echo   Extraia o ZIP portatil completo do CrystalDiskInfo em: Tools\CrystalDiskInfo\
   echo.
   pause
   goto MENU
 )
 echo   Iniciando CrystalDiskInfo...
-start "" "%BASE%\Tools\DiskInfo64.exe"
+start "" /D "%CDI_DIR%" "%CDI_EXE%"
 goto MENU
 
 :DISKMARK

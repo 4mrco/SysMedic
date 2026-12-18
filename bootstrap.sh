@@ -247,9 +247,15 @@ echo "  [3] Interfaces Windows (Consulte Tools/README.txt para recomendações):
 [ -f "$TARGET_DIR/Tools/HWMonitor/HWMonitor.exe" ] \
   && echo "      - HWMonitor (Temperaturas e Voltagens)          : [PRESENTE]" \
   || echo "      - HWMonitor (Temperaturas e Voltagens)          : [OPCIONAL / NÃO ENCONTRADO]"
-[ -f "$TARGET_DIR/Tools/DiskInfo64.exe" ] \
-  && echo "      - CrystalDiskInfo (Saúde de Discos S.M.A.R.T.)  : [PRESENTE]" \
-  || echo "      - CrystalDiskInfo (Saúde de Discos S.M.A.R.T.)  : [OPCIONAL / NÃO ENCONTRADO]"
+if [ -f "$TARGET_DIR/Tools/CrystalDiskInfo/DiskInfo64.exe" ] && [ -d "$TARGET_DIR/Tools/CrystalDiskInfo/CdiResource" ]; then
+  echo "      - CrystalDiskInfo (Saúde de Discos S.M.A.R.T.)  : [PRESENTE]"
+elif [ -f "$TARGET_DIR/Tools/DiskInfo64.exe" ] && [ -d "$TARGET_DIR/Tools/CdiResource" ]; then
+  echo "      - CrystalDiskInfo (Saúde de Discos S.M.A.R.T.)  : [PRESENTE]"
+elif [ -f "$TARGET_DIR/Tools/CrystalDiskInfo/DiskInfo64.exe" ] || [ -f "$TARGET_DIR/Tools/DiskInfo64.exe" ]; then
+  echo "      - CrystalDiskInfo (Saúde de Discos S.M.A.R.T.)  : [INCOMPLETO / FALTA CdiResource]"
+else
+  echo "      - CrystalDiskInfo (Saúde de Discos S.M.A.R.T.)  : [OPCIONAL / NÃO ENCONTRADO]"
+fi
 [ -f "$TARGET_DIR/Tools/CrystalDiskMark8/DiskMark64.exe" ] \
   && echo "      - CrystalDiskMark (Benchmark de Armazenamento)  : [PRESENTE]" \
   || echo "      - CrystalDiskMark (Benchmark de Armazenamento)  : [OPCIONAL / NÃO ENCONTRADO]"

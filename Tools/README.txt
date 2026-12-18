@@ -10,7 +10,7 @@ Para os utilitários gráficos opcionais, você pode colocar as versões portát
 
 1. CrystalDiskInfo (Portátil) — Saúde do SSD/HD e Atributos S.M.A.R.T.
    Download: https://crystalmark.info/en/software/crystaldiskinfo/
-   Coloque o executável em: Tools/DiskInfo64.exe
+   Extraia o ZIP completo (incluindo a pasta CdiResource) em: Tools/CrystalDiskInfo/DiskInfo64.exe
 
 2. CrystalDiskMark (Portátil) — Benchmark de Velocidade de Disco
    Download: https://crystalmark.info/en/software/crystaldiskmark/

@@ -1,4 +1,4 @@
-# bootstrap.ps1 — Instalador universal e bootstrapper para o SysMedic (Windows)
+﻿# bootstrap.ps1 — Instalador universal e bootstrapper para o SysMedic (Windows)
 # Uso:
 #   powershell -ExecutionPolicy Bypass -File bootstrap.ps1
 # Ou diretamente do GitHub:
@@ -206,7 +206,7 @@ Write-Host "  [2] Utilitários Gráficos Opcionais (Windows):"
 $toolsCheck = @(
     @{ Name = "CPU-Z (Processador e Placa-mãe)"; Path = "Tools\CPU-Z\cpuz.exe" },
     @{ Name = "HWMonitor (Temperaturas e Voltagens)"; Path = "Tools\HWMonitor\HWMonitor.exe" },
-    @{ Name = "CrystalDiskInfo (Saúde S.M.A.R.T. de Discos)"; Path = "Tools\DiskInfo64.exe" },
+    @{ Name = "CrystalDiskInfo (Saúde S.M.A.R.T. de Discos)"; Path = "Tools\CrystalDiskInfo\DiskInfo64.exe"; AltPath = "Tools\DiskInfo64.exe"; RequireDir = "CdiResource" },
     @{ Name = "CrystalDiskMark (Benchmark de Armazenamento)"; Path = "Tools\CrystalDiskMark8\DiskMark64.exe" },
     @{ Name = "WizTree (Análise de Espaço em Disco MFT)"; Path = "Tools\WizTree64.exe" },
     @{ Name = "AIDA64 Extreme (Diagnóstico e Stress)"; Path = "Tools\AIDA64 Extreme\aida64.exe" }
@@ -214,9 +214,19 @@ $toolsCheck = @(
 
 foreach ($t in $toolsCheck) {
     $fullPath = Join-Path $TargetDir $t.Path
+    if (-not (Test-Path $fullPath) -and $t.AltPath) {
+        $altFull = Join-Path $TargetDir $t.AltPath
+        if (Test-Path $altFull) { $fullPath = $altFull }
+    }
     if (Test-Path $fullPath) {
-        Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
-        Write-Host "[PRESENTE]" -ForegroundColor Green
+        $parentDir = Split-Path -Parent $fullPath
+        if ($t.RequireDir -and -not (Test-Path (Join-Path $parentDir $t.RequireDir))) {
+            Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
+            Write-Host ("[INCOMPLETO: FALTA " + $t.RequireDir + "]") -ForegroundColor Yellow
+        } else {
+            Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
+            Write-Host "[PRESENTE]" -ForegroundColor Green
+        }
     } else {
         Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
         Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow

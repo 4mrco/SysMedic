@@ -46,11 +46,11 @@ echo "--------------------------------------------------------------------------
 echo "2. INVENTÁRIO DE COMPONENTES INSTALADOS"
 echo "--------------------------------------------------------------------------------"
 echo "[Processador]"
-echo "  Modelo: $(lscpu 2>/dev/null | awk -F: '/^Model name/{sub(/^[ \t]+/, "", $2); print $2; exit}' || echo "N/A")"
+echo "  Modelo: $(LC_ALL=C lscpu 2>/dev/null | awk -F: '/^Model name:/{sub(/^[ \t]+/, "", $2); print $2; exit}' || awk -F: '/^(model name|Hardware)[ \t]*:/{sub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo "N/A")"
 echo "  Cores / Threads: $(nproc 2>/dev/null || echo 1) threads lógicas"
 echo
 echo "[Memória RAM]"
-free -h 2>/dev/null | awk '/^Mem:/{printf "  Total Instalado: %s | Disponível: %s\n", $2, $7}' || true
+LC_ALL=C free -h 2>/dev/null | awk '/^Mem:/{avail=($7!=""?$7:$4); printf "  Total Instalado: %s | Disponível: %s\n", $2, avail}' || true
 echo
 echo "[Unidades de Armazenamento Detectadas]"
 lsblk -d -o NAME,SIZE,MODEL,TRAN 2>/dev/null | awk 'NR>1 && $1 !~ /^(zram|loop|ram)/ {printf "  /dev/%-10s %-8s %-24s [%s]\n", $1, $2, $3, $4}' || true
