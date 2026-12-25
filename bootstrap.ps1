@@ -3,6 +3,10 @@
 #   powershell -ExecutionPolicy Bypass -File bootstrap.ps1
 # Ou diretamente do GitHub:
 #   irm https://raw.githubusercontent.com/4mrco/SysMedic/main/bootstrap.ps1 | iex
+#
+# Quando executado remotamente, baixa a release mais recente (releases/latest)
+# e verifica o SHA-256 em SHA256SUMS.txt; se nao houver release, usa o branch main.
+# Atualizacoes preservam Tools/ (ferramentas Windows) e Laudos/ (relatorios).
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "Stop"
@@ -20,6 +24,55 @@ function Say-Warn($msg) {
 function Say-Error($msg) {
     Write-Host "[ERRO] " -ForegroundColor Red -NoNewline
     Write-Host $msg
+}
+
+function Copy-TreeContents {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    Get-ChildItem -Path $Source -Force | ForEach-Object {
+        $target = Join-Path $Destination $_.Name
+        if ($_.PSIsContainer) {
+            Copy-TreeContents -Source $_.FullName -Destination $target
+        } else {
+            Copy-Item -Path $_.FullName -Destination $target -Force
+        }
+    }
+}
+
+function Sync-Payload {
+    param(
+        [string]$Source,
+        [string]$Destination
+    )
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    $excluded = @("Tools", "Laudos", ".git", ".github", "PROJECT_STATE.md")
+    Get-ChildItem -Path $Source -Force | Where-Object { $excluded -notcontains $_.Name } | ForEach-Object {
+        $target = Join-Path $Destination $_.Name
+        if ($_.PSIsContainer) {
+            Copy-TreeContents -Source $_.FullName -Destination $target
+        } else {
+            Copy-Item -Path $_.FullName -Destination $target -Force
+        }
+    }
+
+    # Preserva Tools/ e Laudos/ existentes; só cria diretórios/READMEs ausentes
+    foreach ($dir in @("Tools", "Laudos")) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Destination $dir) | Out-Null
+    }
+    $readmes = @(
+        @{ Src = "Tools\README.txt"; Dst = "Tools\README.txt" },
+        @{ Src = "Laudos\README.md"; Dst = "Laudos\README.md" }
+    )
+    foreach ($item in $readmes) {
+        $srcFile = Join-Path $Source $item.Src
+        $dstFile = Join-Path $Destination $item.Dst
+        if ((Test-Path $srcFile) -and -not (Test-Path $dstFile)) {
+            Copy-Item -Path $srcFile -Destination $dstFile -Force
+        }
+    }
 }
 
 $SourceDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -121,14 +174,16 @@ if (Test-Path $localMenu) {
             Copy-Item -Path (Join-Path $srcLinux "*") -Destination (Join-Path $TargetDir "Tools-Linux") -Recurse -Force
         }
 
-        # Copiar READMEs
+        # Copiar READMEs padrao sem sobrescrever os existentes
         $srcToolsReadme = Join-Path $SourceDir "Tools\README.txt"
-        if (Test-Path $srcToolsReadme) {
-            Copy-Item -Path $srcToolsReadme -Destination (Join-Path $TargetDir "Tools\README.txt") -Force
+        $dstToolsReadme = Join-Path $TargetDir "Tools\README.txt"
+        if ((Test-Path $srcToolsReadme) -and -not (Test-Path $dstToolsReadme)) {
+            Copy-Item -Path $srcToolsReadme -Destination $dstToolsReadme -Force
         }
         $srcLaudosReadme = Join-Path $SourceDir "Laudos\README.md"
-        if (Test-Path $srcLaudosReadme) {
-            Copy-Item -Path $srcLaudosReadme -Destination (Join-Path $TargetDir "Laudos\README.md") -Force
+        $dstLaudosReadme = Join-Path $TargetDir "Laudos\README.md"
+        if ((Test-Path $srcLaudosReadme) -and -not (Test-Path $dstLaudosReadme)) {
+            Copy-Item -Path $srcLaudosReadme -Destination $dstLaudosReadme -Force
         }
 
         # Reaproveitar ferramentas locais existentes em Tools
@@ -146,21 +201,78 @@ if (Test-Path $localMenu) {
         Say-Info "Configurando diretamente na pasta do repositório: $TargetDir"
     }
 } else {
-    Say-Info "Baixando o SysMedic diretamente do repositório GitHub..."
-    $zipPath = Join-Path $env:TEMP "sysmedic_main.zip"
-    $extractPath = Join-Path $env:TEMP "sysmedic_extract"
-    $repoZipUrl = "https://github.com/4mrco/SysMedic/archive/refs/heads/main.zip"
-    
-    Invoke-WebRequest -Uri $repoZipUrl -OutFile $zipPath -UseBasicParsing
-    if (Test-Path $extractPath) { Remove-Item -Path $extractPath -Recurse -Force }
-    Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
-    
-    $extractedFolder = Join-Path $extractPath "SysMedic-main"
-    if (Test-Path $extractedFolder) {
-        Copy-Item -Path (Join-Path $extractedFolder "*") -Destination $TargetDir -Recurse -Force
+    Say-Info "Baixando o SysMedic diretamente do GitHub..."
+    $repo = "4mrco/SysMedic"
+    $latestBase = "https://github.com/$repo/releases/latest/download"
+    $tmpRoot = Join-Path $env:TEMP ("sysmedic_install_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+
+    try {
+        $payloadDir = $null
+
+        # 1) Tenta a release mais recente com verificacao SHA-256
+        $sumsPath = Join-Path $tmpRoot "SHA256SUMS.txt"
+        $zipName = $null
+        $expectedHash = $null
+        $zipPath = $null
+        $releaseDownloaded = $false
+        try {
+            Say-Info "Consultando a release mais recente no GitHub..."
+            Invoke-WebRequest -Uri "$latestBase/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+            $sumLine = Get-Content -Path $sumsPath | Where-Object { $_ -match '\s+SysMedic-v[^\s]+\.zip$' } | Select-Object -Last 1
+            if (-not $sumLine) { throw "SHA256SUMS.txt nao contem um pacote SysMedic-v*.zip" }
+            $parts = ($sumLine.Trim() -split '\s+')
+            $expectedHash = $parts[0].ToLowerInvariant()
+            $zipName = $parts[$parts.Length - 1]
+            if ($zipName -notmatch '^SysMedic-v[^\s]+\.zip$') {
+                throw "Pacote inesperado em SHA256SUMS.txt: $zipName"
+            }
+            $zipPath = Join-Path $tmpRoot $zipName
+            Say-Info "Baixando $zipName da release mais recente..."
+            Invoke-WebRequest -Uri "$latestBase/$zipName" -OutFile $zipPath -UseBasicParsing
+            $releaseDownloaded = $true
+        } catch {
+            Say-Warn ("Nao foi possivel obter a release mais recente: " + $_.Exception.Message)
+        }
+
+        if ($releaseDownloaded) {
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+                Say-Error "Falha na verificacao SHA-256 de $zipName!"
+                Say-Error ("  Esperado: " + $expectedHash)
+                Say-Error ("  Obtido:   " + $actualHash)
+                Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+                exit 1
+            }
+            Say-Info "SHA-256 verificado com sucesso: $zipName"
+            $releaseExtract = Join-Path $tmpRoot "release_extract"
+            Expand-Archive -Path $zipPath -DestinationPath $releaseExtract -Force
+            $releaseFolder = Join-Path $releaseExtract "SysMedic"
+            if (Test-Path $releaseFolder) {
+                $payloadDir = $releaseFolder
+            } else {
+                $payloadDir = $releaseExtract
+            }
+        } else {
+            # 2) Fallback para o archive do branch main
+            Say-Warn "Usando fallback para o branch main (sem verificacao SHA-256)."
+            $mainZip = Join-Path $tmpRoot "sysmedic_main.zip"
+            $mainExtract = Join-Path $tmpRoot "sysmedic_extract"
+            $repoZipUrl = "https://github.com/$repo/archive/refs/heads/main.zip"
+            Invoke-WebRequest -Uri $repoZipUrl -OutFile $mainZip -UseBasicParsing
+            Expand-Archive -Path $mainZip -DestinationPath $mainExtract -Force
+            $mainFolder = Join-Path $mainExtract "SysMedic-main"
+            if (Test-Path $mainFolder) {
+                $payloadDir = $mainFolder
+            } else {
+                $payloadDir = $mainExtract
+            }
+        }
+
+        Sync-Payload -Source $payloadDir -Destination $TargetDir
+    } finally {
+        Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $extractPath -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # 3. Criar atalhos
