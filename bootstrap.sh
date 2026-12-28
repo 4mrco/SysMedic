@@ -271,6 +271,8 @@ sync_payload() {
     cp -rf "$entry" "$dst/"
   done
 
+  find "$dst/Tools-Linux" \( -type d -name '__pycache__' -o -type f \( -name '*.pyc' -o -name '*.pyo' \) \) -exec rm -rf {} + 2>/dev/null || true
+
   # Preserva Tools/ e Laudos/ existentes; só cria diretórios/READMEs ausentes
   mkdir -p "$dst/Tools" "$dst/Laudos"
   if [ ! -f "$dst/Tools/README.txt" ] && [ -f "$src/Tools/README.txt" ]; then

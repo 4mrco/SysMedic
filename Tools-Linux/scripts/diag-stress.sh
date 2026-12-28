@@ -35,6 +35,11 @@ if [ -z "$COMPONENT" ]; then
   esac
 fi
 
+case "$COMPONENT" in
+  cpu|mem|disk|all) ;;
+  *) echo "ERRO: Componente inválido '$COMPONENT'. Use: cpu, mem, disk ou all." >&2; exit 1 ;;
+esac
+
 if [ -z "$DUR" ]; then
   printf '  Duração em segundos [30] > '
   read -r s
@@ -51,18 +56,42 @@ LOGF="$(mktemp /tmp/diag_stress.XXXXXX)"
 DISK_TEST_FILE=""
 PIDS=()
 
+kill_tree() {
+  local pid="$1" sig="${2:-TERM}"
+  local children="" child=""
+  if command -v pgrep >/dev/null 2>&1; then
+    children="$(pgrep -P "$pid" 2>/dev/null || true)"
+  elif command -v ps >/dev/null 2>&1; then
+    children="$(ps -o pid= --ppid "$pid" 2>/dev/null || true)"
+  fi
+  for child in $children; do
+    [ -n "$child" ] && kill_tree "$child" "$sig"
+  done
+  kill "-$sig" "$pid" 2>/dev/null || true
+}
+
 cleanup() {
   trap - INT TERM EXIT
   echo
   echo "  Finalizando processos de estresse em segundo plano..."
+  local any_alive=0 pid=""
   for pid in "${PIDS[@]:-}"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-      kill -9 "$pid" 2>/dev/null || true
+      kill_tree "$pid" TERM
+      any_alive=1
     fi
   done
-  # Kill any child dd or stress processes in subshells
-  pkill -P $$ 2>/dev/null || true
+  pkill -TERM -P $$ 2>/dev/null || true
+  if [ "$any_alive" -eq 1 ]; then
+    sleep 0.2
+    for pid in "${PIDS[@]:-}"; do
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill_tree "$pid" KILL
+      fi
+    done
+  fi
+  pkill -KILL -P $$ 2>/dev/null || true
+  wait 2>/dev/null || true
   if [ -n "$DISK_TEST_FILE" ] && [ -f "$DISK_TEST_FILE" ]; then
     rm -f "$DISK_TEST_FILE" 2>/dev/null || true
   fi
@@ -105,9 +134,11 @@ start_mem() {
     PIDS+=($!)
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c "
-import sys, time, multiprocessing
+import sys, time, signal, multiprocessing
 
 def mem_worker(mb, dur):
+    signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda _s, _f: sys.exit(0))
     try:
         chunk = bytearray(mb * 1024 * 1024)
         end = time.time() + dur
@@ -124,6 +155,18 @@ if __name__ == '__main__':
     workers = max(1, min(multiprocessing.cpu_count(), 4))
     per_worker = max(32, total_mb // workers)
     procs = [multiprocessing.Process(target=mem_worker, args=(per_worker, dur)) for _ in range(workers)]
+
+    def stop_workers(_sig, _fr):
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(timeout=0.3)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop_workers)
+    signal.signal(signal.SIGINT, stop_workers)
+
     for p in procs: p.start()
     for p in procs: p.join()
 " "$free_mb" "$DUR" 2>/dev/null &
@@ -143,10 +186,13 @@ start_disk() {
   DISK_TEST_FILE="$target_dir/.diag_stress_io.$$"
 
   (
+    trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "$DISK_TEST_FILE" 2>/dev/null || true; exit 0' TERM INT
     local end=$(( $(date +%s) + DUR ))
     while [ "$(date +%s)" -lt "$end" ]; do
-      dd if=/dev/zero of="$DISK_TEST_FILE" bs=1M count=128 oflag=dsync conv=fsync 2>/dev/null || break
-      dd if="$DISK_TEST_FILE" of=/dev/null bs=1M 2>/dev/null || break
+      dd if=/dev/zero of="$DISK_TEST_FILE" bs=1M count=128 oflag=dsync conv=fsync 2>/dev/null &
+      wait $! || break
+      dd if="$DISK_TEST_FILE" of=/dev/null bs=1M 2>/dev/null &
+      wait $! || break
       rm -f "$DISK_TEST_FILE" 2>/dev/null || true
     done
   ) &
@@ -208,7 +254,7 @@ get_cpu_temp() {
   fi
 
   if [ "$temp" -gt 0 ] 2>/dev/null; then
-    awk -v x="$temp" 'BEGIN{printf "%.1f", x/1000}'
+    LC_NUMERIC=C awk -v x="$temp" 'BEGIN{printf "%.1f", x/1000}'
   else
     echo "N/A"
   fi

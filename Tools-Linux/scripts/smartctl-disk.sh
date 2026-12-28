@@ -38,49 +38,68 @@ echo "================================================================="
 echo "  Diagnóstico de Saúde S.M.A.R.T.: $DEV"
 echo "================================================================="
 
-# Sondar dispositivo e verificar se -d sat é necessário para bridges USB
-EXTRA_ARGS=()
-PROBE_OUT=$(SMART_RUN -i "$DEV" 2>&1 || true)
-if echo "$PROBE_OUT" | grep -qE "Unknown USB bridge|Please specify device type"; then
-  echo "  (Controlador de bridge USB detectado. Utilizando modo de tradução SAT: -d sat)"
-  EXTRA_ARGS=("-d" "sat")
-  PROBE_OUT=$(SMART_RUN "${EXTRA_ARGS[@]}" -i "$DEV" 2>&1 || true)
-fi
+# Executa coleta única (-i -H -A) em uma única elevação de privilégio (evita múltiplos prompts pkexec)
+SMART_RC=0
+SMART_RAW="$(run_as_root bash -c '
+  runner="$1"; bin="$2"; dev="$3"
+  rc=0
+  out="$(bash "$runner" "$bin" -i -H -A "$dev" 2>&1)" || rc=$?
+  if printf "%s\n" "$out" | grep -qiE "Unknown USB bridge|Please specify device type|Unable to detect device type"; then
+    for dtype in sat sntjmicron sntrealtek sntasmedia; do
+      rc2=0
+      out2="$(bash "$runner" "$bin" -d "$dtype" -i -H -A "$dev" 2>&1)" || rc2=$?
+      if ! printf "%s\n" "$out2" | grep -qiE "Unknown USB bridge|Please specify device type|Unable to detect device type|Open device.*failed"; then
+        printf "__SYSMEDIC_DTYPE__=%s\n%s\n" "$dtype" "$out2"
+        exit "$rc2"
+      fi
+    done
+  fi
+  printf "%s\n" "$out"
+  exit "$rc"
+' _ "$ROOT/scripts/runner.sh" "$BIN" "$DEV" 2>&1)" || SMART_RC=$?
+
+DETECTED_DTYPE=""
+SMART_OUT="$SMART_RAW"
+case "$SMART_RAW" in
+  __SYSMEDIC_DTYPE__=*)
+    DETECTED_DTYPE="${SMART_RAW%%$'\n'*}"
+    DETECTED_DTYPE="${DETECTED_DTYPE#__SYSMEDIC_DTYPE__=}"
+    SMART_OUT="${SMART_RAW#*$'\n'}"
+    echo "  (Bridge USB detectada. Modo de tradução utilizado: -d $DETECTED_DTYPE)"
+    ;;
+esac
 
 echo
 echo "--- Identificação do Dispositivo ---"
-echo "$PROBE_OUT" | grep -E 'Model Family|Device Model|Model Number|Serial Number|LU WWN|Firmware Version|User Capacity|Rotation Rate|Form Factor|Transport protocol' || echo "$PROBE_OUT" | head -15
+printf '%s\n' "$SMART_OUT" | grep -E 'Model Family|Device Model|Model Number|Serial Number|LU WWN|Firmware Version|User Capacity|Rotation Rate|Form Factor|Transport protocol|NVMe Version' || printf '%s\n' "$SMART_OUT" | head -15
 
 echo
 echo "--- Avaliação Geral de Saúde ---"
-HEALTH_OUT=$(SMART_RUN "${EXTRA_ARGS[@]}" -H "$DEV" 2>&1 || true)
-if echo "$HEALTH_OUT" | grep -qE "PASSED|OK"; then
+if printf '%s\n' "$SMART_OUT" | grep -qiE "Permission denied|No medium found|Open device.*failed|Unknown USB bridge|Unable to detect device type|Please specify device type"; then
+  printf '\033[1;33m  >>> RESULTADO: NÃO TESTADO / SEM ACESSO AO DISPOSITIVO (código %d) <<<\033[0m\n' "$SMART_RC"
+elif printf '%s\n' "$SMART_OUT" | grep -qE "SMART overall-health self-assessment test result:[[:space:]]*PASSED|SMART Health Status:[[:space:]]*OK" && ! (( SMART_RC & 8 )); then
   printf '\033[1;32m  >>> RESULTADO: SAUDÁVEL / APROVADO <<<\033[0m\n'
-elif echo "$HEALTH_OUT" | grep -qE "FAILED|FAIL"; then
+elif printf '%s\n' "$SMART_OUT" | grep -qE "SMART overall-health self-assessment test result:[[:space:]]*FAILED|SMART Health Status:.*(FAILED|FAILING|BAD)" || (( SMART_RC & 8 )); then
   printf '\033[1;31m  >>> RESULTADO: ALERTA / DISCO REPORTANDO FALHA <<<\033[0m\n'
 else
-  printf '  >>> Avaliação: <<<\n'
+  printf '  >>> Avaliação (código %d): <<<\n' "$SMART_RC"
 fi
-echo "$HEALTH_OUT" | grep -E 'SMART overall-health|SMART Health Status|result:' || echo "$HEALTH_OUT"
+printf '%s\n' "$SMART_OUT" | grep -E 'SMART overall-health|SMART Health Status|result:' || printf '%s\n' "$SMART_OUT" | tail -10
 
 echo
 echo "--- Métricas Principais de Saúde e Vida Útil ---"
-ATTR_OUT=$(SMART_RUN "${EXTRA_ARGS[@]}" -A "$DEV" 2>&1 || true)
-
-# If NVMe drive
-if echo "$DEV" | grep -q "nvme"; then
-  echo "$ATTR_OUT" | grep -E 'Temperature|Available Spare|Percentage Used|Data Units Read|Data Units Written|Host Read|Host Write|Power Cycles|Power On Hours|Unsafe Shutdowns|Media and Data Integrity Errors|Error Information' || echo "$ATTR_OUT"
+if printf '%s\n' "$SMART_OUT" | grep -qiE "NVMe Version:|Transport protocol:[[:space:]]*NVMe|SMART/Health Information \(NVMe" || [[ "$DEV" == *nvme* ]]; then
+  printf '%s\n' "$SMART_OUT" | grep -E 'Temperature|Available Spare|Percentage Used|Data Units Read|Data Units Written|Host Read|Host Write|Power Cycles|Power On Hours|Unsafe Shutdowns|Media and Data Integrity Errors|Error Information' || printf '%s\n' "$SMART_OUT"
 else
-  # ATA / SATA drive attributes table
-  if echo "$ATTR_OUT" | grep -q "ATTRIBUTE_NAME"; then
-    echo "$ATTR_OUT" | awk '
+  if printf '%s\n' "$SMART_OUT" | grep -q "ATTRIBUTE_NAME"; then
+    printf '%s\n' "$SMART_OUT" | awk '
       /ID# ATTRIBUTE_NAME/ { print "  "$0; next }
-      /Raw_Read_Error_Rate|Reallocated_Sector_Ct|Power_On_Hours|Power_Cycle_Count|Wear_Leveling_Count|Temperature_Celsius|Current_Pending_Sector|Offline_Uncorrectable|CRC_Error_Count|Total_LBAs_Written/ {
+      /Raw_Read_Error_Rate|Reallocated_Sector_Ct|Power_On_Hours|Power_Cycle_Count|Wear_Leveling_Count|Percent_Lifetime_Remain|Media_Wearout_Indicator|SSD_Life_Left|Available_Reservd_Space|Program_Fail_Cnt_Total|Erase_Fail_Count_Total|Reported_Uncorrect|Temperature_Celsius|Airflow_Temperature_Cel|Current_Pending_Sector|Offline_Uncorrectable|CRC_Error_Count|UDMA_CRC_Error_Count|Total_LBAs_Written|Host_Writes_32MiB/ {
         print "  "$0
       }
     '
   else
-    echo "$ATTR_OUT" | head -30
+    printf '%s\n' "$SMART_OUT" | head -30
   fi
 fi
 

@@ -2,20 +2,27 @@ name: Build, Validate & Release SysMedic
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
-
-permissions:
-  contents: write
+  pull_request:
+    branches: ["main"]
 
 jobs:
-  validate-and-release:
-    name: Validate Linux Scripts & Publish Release
+  validate:
+    name: Validate Scripts, Tests & Packaging Hygiene
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate Linux scripts
+      - name: Install validation tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq desktop-file-utils shellcheck
+
+      - name: Validate Linux scripts, Python, line endings & Desktop Entry
         run: |
           set -euo pipefail
           mapfile -d '' scripts < <(git ls-files -z '*.sh')
@@ -23,14 +30,73 @@ jobs:
             echo "bash -n $script"
             bash -n "$script"
           done
+          echo "shellcheck (error severity)"
+          shellcheck -S error -e SC1091 "${scripts[@]}"
+
           echo "python3 -m py_compile Tools-Linux/tui/modern_menu.py"
           python3 -m py_compile Tools-Linux/tui/modern_menu.py
+
+          echo "desktop-file-validate Diagnostico.desktop"
+          desktop-file-validate Diagnostico.desktop
+
+          python3 - <<'PY'
+          import pathlib, sys, yaml
+
+          for p in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(p.read_text(encoding="utf-8"))
+
+          bad = []
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if not p.is_file() or ".git" in p.parts:
+                  continue
+              data = p.read_bytes()
+              if p.suffix in (".sh", ".py", ".desktop", ".yml"):
+                  if b"\r" in data:
+                      bad.append(f"{p}: unexpected CR (\\r)")
+              elif p.suffix == ".bat":
+                  if b"\r\n" not in data or b"\n" in data.replace(b"\r\n", b""):
+                      bad.append(f"{p}: missing CRLF")
+                  if not data.isascii():
+                      bad.append(f"{p}: non-ASCII bytes in .bat")
+              elif p.suffix == ".ps1":
+                  if b"\r\n" not in data or b"\n" in data.replace(b"\r\n", b""):
+                      bad.append(f"{p}: missing CRLF")
+
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Line endings, ASCII (.bat) and YAML checks OK.")
+          PY
+
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -Command '
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile("bootstrap.ps1", [ref]$null, [ref]$errors)
+              if ($errors.Count -gt 0) {
+                $errors | ForEach-Object { Write-Error $_.ToString() }
+                exit 1
+              }
+              Write-Host "PowerShell AST parse OK."
+            '
+          fi
+
           if [ -d tests ]; then
             while IFS= read -r -d '' test_file; do
               echo "Executando teste: $test_file"
               bash "$test_file"
             done < <(find tests -type f -name '*.sh' -print0 | sort -z)
           fi
+
+  release:
+    name: Package & Publish Release
+    needs: validate
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Package release archives
         env:

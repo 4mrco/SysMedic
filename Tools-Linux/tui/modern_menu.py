@@ -15,6 +15,7 @@ Features:
 import os
 import sys
 import re
+import time
 import signal
 import atexit
 import termios
@@ -44,31 +45,19 @@ BOLD = CSI + "1m"
 DIM = CSI + "2m"
 
 class Palette:
-    def __init__(self, dark=True):
-        if dark:
-            self.bg    = (22, 23, 27)
-            self.panel = (33, 36, 42)
-            self.bar   = (47, 53, 63)
-            self.fg    = (215, 218, 224)
-            self.mut   = (130, 136, 148)
-            self.acc   = (90, 160, 214)
-            self.accf  = (10, 12, 16)
-            self.selbg = (56, 88, 128)
-        else:
-            self.bg    = (247, 247, 249)
-            self.panel = (230, 231, 235)
-            self.bar   = (214, 216, 221)
-            self.fg    = (40, 42, 48)
-            self.mut   = (122, 126, 134)
-            self.acc   = (48, 122, 218)
-            self.accf  = (255, 255, 255)
-            self.selbg = (164, 199, 242)
+    def __init__(self):
+        self.bg   = (22, 23, 27)
+        self.fg   = (215, 218, 224)
+        self.mut  = (130, 136, 148)
+        self.acc  = (90, 160, 214)
+        self.accf = (10, 12, 16)
 
 class Screen:
     def __init__(self):
         self.fd = 0
         self._old = None
         self._in_raw = False
+        self.resized = False
         self.update_size()
         atexit.register(self.leave)
 
@@ -152,24 +141,47 @@ class Screen:
         return ("key", s)
 
 class Menu:
+    NUM_TIMEOUT = 0.45
+
     def __init__(self, scr, pal, title, items):
         self.scr = scr
         self.p = pal
         self.title = title
         self.items = items
         self.sel = 0
+        self.scroll = 0
+        self.num_buf = ""
+        self.last_num_time = 0.0
+        self.has_exit = bool(items and items[-1][1] == "EXIT")
+        self.max_num = (len(items) - 1) if self.has_exit else len(items)
+
+    def _clamp_scroll(self, visible):
+        if self.sel < self.scroll:
+            self.scroll = self.sel
+        elif self.sel >= self.scroll + visible:
+            self.scroll = self.sel - visible + 1
+        max_scroll = max(0, len(self.items) - visible)
+        self.scroll = max(0, min(self.scroll, max_scroll))
 
     def render(self):
         p, s = self.p, self.scr
         s.update_size()
         w = max(s.w, 40)
-        out = [RESET, bg(p.bg), CSI + "2J" + CSI + "H"]
-        out.append(CSI + "1;1H" + BOLD + fg(p.fg) + " " + self.title)
-        out.append(CSI + "2;1H" + DIM + fg(p.mut) + "  " + "↑/↓ navegar · Enter selecionar · clique do mouse · q/Esc sair")
+        h = max(s.h, 8)
         top = 4
-        for i, (label, _v) in enumerate(self.items):
-            row = top + i
-            num_str = f"{i+1:2d}" if (i + 1) < len(self.items) else " 0"
+        visible = max(1, h - top - 1)
+        self._clamp_scroll(visible)
+
+        out = [RESET, bg(p.bg), CSI + "2J" + CSI + "H"]
+        out.append(CSI + "1;1H" + BOLD + fg(p.fg) + " " + self.title[:w - 2])
+        out.append(CSI + "2;1H" + DIM + fg(p.mut) + "  " + "↑/↓ navegar · números/Enter selecionar · mouse · q/Esc sair"[:w - 3])
+
+        end_idx = min(len(self.items), self.scroll + visible)
+        for row_off, i in enumerate(range(self.scroll, end_idx)):
+            label, _v = self.items[i]
+            row = top + row_off
+            is_exit = self.has_exit and (i == len(self.items) - 1)
+            num_str = " 0" if is_exit else f"{i + 1:2d}"
             text = f"  {num_str}. {label}"
             text = text[:w - 1]
             pad = " " * max(0, w - len(text) - 1)
@@ -177,46 +189,124 @@ class Menu:
                 out.append(f"{CSI}{row};1H" + bg(p.acc) + fg(p.accf) + BOLD + text + pad)
             else:
                 out.append(f"{CSI}{row};1H" + bg(p.bg) + fg(p.fg) + text + pad)
+
+        hints = []
+        if self.scroll > 0:
+            hints.append("▲ mais acima")
+        if end_idx < len(self.items):
+            hints.append("▼ mais abaixo")
+        if self.num_buf:
+            hints.append(f"Atalho: {self.num_buf}_ (2º dígito ou Enter)")
+        status_line = "  " + " · ".join(hints) if hints else ""
+        out.append(f"{CSI}{h};1H" + bg(p.bg) + DIM + fg(p.mut) + status_line[:w - 1])
         out.append(RESET + bg(p.bg))
         sys.stdout.write("".join(out))
         sys.stdout.flush()
+
+    def handle_digit(self, digit, now):
+        if self.max_num <= 0:
+            return None
+        if not self.num_buf and digit == "0" and self.has_exit:
+            self.sel = len(self.items) - 1
+            self.render()
+            return self.items[self.sel][1]
+
+        cand = self.num_buf + digit
+        val = int(cand)
+        if 1 <= val <= self.max_num:
+            if val * 10 <= self.max_num:
+                self.num_buf = cand
+                self.last_num_time = now
+                self.sel = val - 1
+                self.render()
+                return None
+            self.num_buf = ""
+            self.sel = val - 1
+            self.render()
+            return self.items[self.sel][1]
+
+        self.num_buf = ""
+        dval = int(digit)
+        if 1 <= dval <= self.max_num:
+            return self.handle_digit(digit, now)
+        self.render()
+        return None
+
+    def check_num_timeout(self, now):
+        if self.num_buf and (now - self.last_num_time) >= self.NUM_TIMEOUT:
+            val = int(self.num_buf)
+            self.num_buf = ""
+            if 1 <= val <= self.max_num:
+                self.sel = val - 1
+                self.render()
+                return self.items[self.sel][1]
+            self.render()
+        return None
 
     def loop(self):
         s = self.scr
         self.render()
         top = 4
-        num_buf = ""
-        last_num_time = 0
         while True:
-            t, v = s.readkey(0.3)
+            poll_timeout = 0.08 if self.num_buf else 0.3
+            ev = s.readkey(poll_timeout)
+            t, v = ev[0], ev[1]
+
+            if s.resized:
+                s.resized = False
+                self.render()
+
+            now = time.monotonic()
+            timed_out = self.check_num_timeout(now)
+            if timed_out is not None:
+                return timed_out
+
             if t == "idle":
                 continue
             if t == "key":
                 if v in ("q", "esc", "ctrl-c"):
+                    self.num_buf = ""
                     return None
                 if v == "up":
+                    self.num_buf = ""
                     self.sel = (self.sel - 1) % len(self.items)
                     self.render()
                 elif v == "down":
+                    self.num_buf = ""
                     self.sel = (self.sel + 1) % len(self.items)
                     self.render()
+                elif v == "backspace":
+                    if self.num_buf:
+                        self.num_buf = self.num_buf[:-1]
+                        self.last_num_time = now
+                        self.render()
                 elif v == "enter":
+                    if self.num_buf:
+                        val = int(self.num_buf)
+                        self.num_buf = ""
+                        if 1 <= val <= self.max_num:
+                            self.sel = val - 1
                     return self.items[self.sel][1]
                 elif isinstance(v, str) and v.isdigit():
-                    num = int(v)
-                    if 1 <= num <= len(self.items):
-                        self.sel = num - 1
-                        self.render()
-                        return self.items[self.sel][1]
-                    elif num == 0:
-                        self.sel = len(self.items) - 1
-                        self.render()
-                        return self.items[self.sel][1]
+                    chosen = self.handle_digit(v, now)
+                    if chosen is not None:
+                        return chosen
             elif t == "mouse":
-                btn, _x, y, press = v
-                if btn == 0 and press:
-                    idx = y - top
-                    if 0 <= idx < len(self.items):
+                btn, _x, y, press = ev[1], ev[2], ev[3], ev[4]
+                if btn == 64 and press:
+                    self.num_buf = ""
+                    self.sel = max(0, self.sel - 1)
+                    self.render()
+                elif btn == 65 and press:
+                    self.num_buf = ""
+                    self.sel = min(len(self.items) - 1, self.sel + 1)
+                    self.render()
+                elif btn == 0 and press:
+                    self.num_buf = ""
+                    visible = max(1, max(s.h, 8) - top - 1)
+                    row_off = y - top
+                    idx = self.scroll + row_off
+                    if 0 <= row_off < visible and 0 <= idx < len(self.items):
                         self.sel = idx
                         self.render()
                         return self.items[idx][1]
@@ -244,7 +334,11 @@ class InputBox:
         self.render()
         s = self.scr
         while True:
-            t, v = s.readkey(0.3)
+            ev = s.readkey(0.3)
+            t, v = ev[0], ev[1]
+            if s.resized:
+                s.resized = False
+                self.render()
             if t == "idle":
                 continue
             if t == "key":
@@ -267,9 +361,13 @@ class App:
     def __init__(self, base):
         self.base = os.path.abspath(base)
         self.scr = Screen()
-        self.p = Palette(dark=True)
+        self.p = Palette()
         self.items = []
-        signal.signal(signal.SIGWINCH, lambda _sig, _fr: self.scr.update_size())
+        signal.signal(signal.SIGWINCH, self._on_winch)
+
+    def _on_winch(self, _sig, _fr):
+        self.scr.update_size()
+        self.scr.resized = True
 
     def build(self):
         self.items = [
@@ -299,7 +397,7 @@ class App:
         for line in out.strip().splitlines():
             m = dict(re.findall(r'(\w+)="([^"]*)"', line))
             name = m.get("NAME", "")
-            if not name or name.startswith(("loop", "zram", "ram", "fd")):
+            if not name or name.startswith(("loop", "zram", "ram", "fd", "sr")) or re.match(r"^mmcblk\d+boot\d+$", name):
                 continue
             size = m.get("SIZE", "")
             model = m.get("MODEL", "Dispositivo Genérico")
@@ -342,9 +440,15 @@ class App:
         if v is None:
             return None
         if v == "CLI":
-            return ["bash", os.path.join(self.base, "scripts", "disk-benchmark.sh"), "."]
+            return ["bash", os.path.join(self.base, "scripts", "disk-benchmark.sh")]
         else:
             return ["bash", os.path.join(self.base, "tools", "KDiskMark", "run.sh")]
+
+    def ncdu_setup(self):
+        target = InputBox(self.scr, self.p, "Diretório para analisar com ncdu:", default=".").loop()
+        if target is None:
+            return None
+        return ["bash", os.path.join(self.base, "tools", "ncdu", "run.sh"), target.strip() or "."]
 
     def run(self):
         s = self.scr
@@ -375,7 +479,7 @@ class App:
                 elif opt == "BENCH":
                     cmd = self.bench_setup()
                 elif opt == "NCDU":
-                    cmd = ["bash", os.path.join(tools, "ncdu", "run.sh"), "."]
+                    cmd = self.ncdu_setup()
                 elif opt == "STRESS":
                     cmd = self.stress_setup()
                 elif opt == "RAMTEST":
@@ -400,13 +504,17 @@ class App:
                 # Run external tool
                 s.leave()
                 ret = 0
+                child_env = os.environ.copy()
+                child_env["SYSMEDIC_NO_PAUSE"] = "1"
                 try:
-                    ret = subprocess.call(cmd)
+                    ret = subprocess.call(cmd, env=child_env)
                 except KeyboardInterrupt:
-                    pass
+                    ret = 130
 
-                # Pause before returning to menu (always pause if error occurred, or for standard text diagnostic tools)
-                if ret != 0 or (opt not in ("CPUX", "NCDU") and not (opt == "BENCH" and cmd and "KDiskMark" in str(cmd))):
+                # Pause before returning to menu (skip for interactive/live TUI tools exiting cleanly)
+                is_live_hw = (opt == "HW" and "-w" in cmd and ret in (0, 130))
+                is_gui_bench = (opt == "BENCH" and cmd and "KDiskMark" in str(cmd))
+                if not is_live_hw and (ret != 0 or (opt not in ("CPUX", "NCDU") and not is_gui_bench)):
                     try:
                         input("\n  [Pressione Enter para voltar ao menu] ")
                     except Exception:

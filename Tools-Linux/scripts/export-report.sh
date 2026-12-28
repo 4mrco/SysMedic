@@ -216,21 +216,24 @@ fi
 # --- Teste E: Integridade de Drivers e Periféricos ---
 echo
 echo ">> [TESTADO] Reconhecimento e Drivers dos Controladores PCI/USB:"
-MISSING_DRV=$(lspci -k 2>/dev/null | awk '
-  /^[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]/ {
-    if (act && !drv) print dev;
-    dev=$0; drv=0; act=0;
-    if (dev ~ /Network|Ethernet|Wireless|VGA|3D|Display|Audio|SATA|RAID|Non-Volatile/) act=1;
-  }
-  /Kernel driver in use:/ { drv=1 }
-  END { if (act && !drv) print dev; }
-' || true)
-
-if [ -z "$MISSING_DRV" ]; then
-  echo "  * Drivers: [APROVADO] Todos os dispositivos de rede, vídeo, áudio e storage possuem drivers ativos."
+PCI_AUDIT=""
+PCI_RC=0
+PCI_AUDIT="$(audit_pci_drivers)" || PCI_RC=$?
+if [ "$PCI_RC" -eq 2 ]; then
+  echo "  * Drivers: [NÃO TESTADO] Comando lspci indisponível neste ambiente."
 else
-  echo "  * Drivers: [ALERTA] Dispositivo(s) identificado(s) sem driver carregado:"
-  echo "$MISSING_DRV" | sed 's/^/    - /'
+  MISSING_DRV="$(printf '%s\n' "$PCI_AUDIT" | awk -F'\t' '$1=="MISSING"{print $2}' || true)"
+  OPTIONAL_DRV="$(printf '%s\n' "$PCI_AUDIT" | awk -F'\t' '$1=="OPTIONAL"{print $2}' || true)"
+  if [ -z "$MISSING_DRV" ]; then
+    echo "  * Drivers: [APROVADO] Todos os dispositivos de rede, vídeo, áudio e storage possuem drivers ativos."
+    if [ -n "$OPTIONAL_DRV" ]; then
+      echo "    (Observação: dispositivo(s) opcional(is) com módulo presente e sem bind ativo):"
+      printf '%s\n' "$OPTIONAL_DRV" | sed 's/^/    - /'
+    fi
+  else
+    echo "  * Drivers: [ALERTA] Dispositivo(s) identificado(s) sem driver carregado:"
+    printf '%s\n' "$MISSING_DRV" | sed 's/^/    - /'
+  fi
 fi
 
 # --- Testes Adicionais (se executados ou pendentes) ---

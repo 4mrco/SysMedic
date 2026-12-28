@@ -22,7 +22,10 @@ show_sysfs() {
   for h in /sys/class/hwmon/hwmon*; do
     [ -d "$h" ] || continue
     local chip_name="unknown"
-    [ -f "$h/name" ] && chip_name="$(cat "$h/name" 2>/dev/null)"
+    if [ -f "$h/name" ]; then
+      chip_name="$(cat "$h/name" 2>/dev/null || true)"
+      [ -n "$chip_name" ] || chip_name="unknown"
+    fi
     printf '\033[1;36m## %s (%s)\033[0m\n' "$chip_name" "${h##*/}"
 
     for f in "$h"/*_input; do
@@ -30,24 +33,25 @@ show_sysfs() {
       local base="${f%_input}"
       local v="" label="" unit=""
       v="$(cat "$f" 2>/dev/null || true)"
-      [ -n "$v" ] || continue
+      [[ "$v" =~ ^-?[0-9]+$ ]] || continue
 
       if [ -f "${base}_label" ]; then
-        label="$(cat "${base}_label" 2>/dev/null)"
-      else
-        label="$(basename "$base")"
+        label="$(cat "${base}_label" 2>/dev/null || true)"
       fi
+      [ -n "$label" ] || label="$(basename "$base")"
 
       case "$base" in
-        *temp*) unit="°C";  v=$(awk -v x="$v" 'BEGIN{printf "%.1f", x/1000}') ;;
-        *fan*)  unit="RPM"; v=$(awk -v x="$v" 'BEGIN{printf "%.0f", x}') ;;
-        *in*)   unit="V";   v=$(awk -v x="$v" 'BEGIN{printf "%.3f", x/1000}') ;;
-        *power*)unit="W";   v=$(awk -v x="$v" 'BEGIN{printf "%.1f", x/1000000}') ;;
-        *curr*) unit="A";   v=$(awk -v x="$v" 'BEGIN{printf "%.2f", x/1000}') ;;
+        *temp*) unit="°C";  v=$(LC_NUMERIC=C awk -v x="$v" 'BEGIN{printf "%.1f", x/1000}') ;;
+        *fan*)  unit="RPM"; v=$(LC_NUMERIC=C awk -v x="$v" 'BEGIN{printf "%.0f", x}') ;;
+        *in*)   unit="V";   v=$(LC_NUMERIC=C awk -v x="$v" 'BEGIN{printf "%.3f", x/1000}') ;;
+        *power*)unit="W";   v=$(LC_NUMERIC=C awk -v x="$v" 'BEGIN{printf "%.1f", x/1000000}') ;;
+        *curr*) unit="A";   v=$(LC_NUMERIC=C awk -v x="$v" 'BEGIN{printf "%.2f", x/1000}') ;;
         *)      unit="" ;;
       esac
 
-      printf '  %-26s %s %s\n' "$label" "$v" "$unit"
+      printf '  '
+      pad_right "$label" 26
+      printf ' %s %s\n' "$v" "$unit"
       found=1
     done
     echo
@@ -69,7 +73,10 @@ echo
 if command -v sensors >/dev/null 2>&1; then
   if [ "$LIVE" -eq 1 ]; then
     if command -v watch >/dev/null 2>&1; then
-      exec watch -n 2 -c sensors
+      rc=0
+      watch -n 2 -c sensors || rc=$?
+      [ "$rc" -eq 130 ] && exit 0
+      exit "$rc"
     else
       trap 'exit 0' INT TERM
       while true; do

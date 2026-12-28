@@ -14,28 +14,12 @@ echo "================================================================="
 echo "  Analisando registros do kernel desde a inicialização..."
 
 LOG_SRC=""
-if command -v journalctl >/dev/null 2>&1; then
-  LOG_SRC="$(journalctl -k -b --no-pager 2>/dev/null || true)"
-fi
-
-if [ -z "$LOG_SRC" ] && [ "$EUID" -eq 0 ]; then
-  LOG_SRC="$(dmesg 2>/dev/null || true)"
-fi
-
-if [ -z "$LOG_SRC" ]; then
-  # Try reading with sudo if restricted
-  if command -v sudo >/dev/null 2>&1; then
-    echo "  (Permissão necessária para ler o buffer dmesg...)"
-    LOG_SRC="$(sudo dmesg 2>/dev/null || true)"
-  fi
-fi
-
-if [ -z "$LOG_SRC" ]; then
-  echo "  AVISO: Não foi possível obter os logs do kernel (dmesg restrito e sem permissão)."
+if ! LOG_SRC="$(read_kernel_log 1)"; then
+  printf '  \033[1;33m[NÃO TESTADO / SEM PERMISSÃO]\033[0m Não foi possível obter os logs do kernel (dmesg/journalctl restrito e sem permissão).\n'
   echo "  Execute novamente com: sudo bash $0"
   echo "================================================================="
   if [ -t 0 ] && [ -t 1 ]; then pause_prompt; fi
-  exit 0
+  exit 2
 fi
 
 TOTAL_ERRORS=0

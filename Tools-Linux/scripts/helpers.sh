@@ -7,8 +7,47 @@ have_tui() {
 }
 
 pause_prompt() {
+  [ "${SYSMEDIC_NO_PAUSE:-0}" = "1" ] && return 0
   echo
   read -rp "  [Pressione Enter para continuar] " _
+}
+
+# Imprime texto alinhado à direita por largura de caracteres UTF-8 (evita deslocamento por bytes multibyte)
+pad_right() {
+  local text="${1:-}"
+  local width="${2:-0}"
+  local char_len=0
+  local _probe="á"
+  if [ "${#_probe}" -eq 1 ]; then
+    char_len=${#text}
+  else
+    char_len=$(LC_ALL=C.UTF-8 awk -v s="$text" 'BEGIN{print length(s)}' 2>/dev/null || printf '%s' "${#text}")
+  fi
+  printf '%s' "$text"
+  if [ "$width" -gt "$char_len" ]; then
+    printf '%*s' "$(( width - char_len ))" ""
+  fi
+}
+
+# Trunca texto por contagem de caracteres UTF-8
+truncate_utf8() {
+  local text="${1:-}"
+  local max_len="${2:-28}"
+  local char_len=0
+  local _probe="á"
+  if [ "${#_probe}" -eq 1 ]; then
+    char_len=${#text}
+    if [ "$char_len" -gt "$max_len" ] && [ "$max_len" -gt 3 ]; then
+      printf '%s...' "${text:0:$(( max_len - 3 ))}"
+    else
+      printf '%s' "$text"
+    fi
+  else
+    LC_ALL=C.UTF-8 awk -v s="$text" -v m="$max_len" 'BEGIN{
+      if (length(s) > m && m > 3) printf "%s...", substr(s, 1, m - 3);
+      else printf "%s", s;
+    }'
+  fi
 }
 
 # Executa comando como root usando sudo/pkexec se necessário
@@ -26,6 +65,70 @@ run_as_root() {
   fi
 }
 
+# Lê logs do kernel (journalctl ou dmesg, com elevação opcional)
+# Retorna 0 se houver conteúdo legível, 1 se vazio/restrito.
+read_kernel_log() {
+  local allow_elevate="${1:-1}"
+  local out=""
+
+  if command -v journalctl >/dev/null 2>&1; then
+    out="$(journalctl -k -b --no-pager 2>/dev/null || true)"
+  fi
+
+  if [ -z "$out" ]; then
+    out="$(dmesg 2>/dev/null || true)"
+  fi
+
+  if [ -z "$out" ] && [ "$allow_elevate" = "1" ]; then
+    if [ "$EUID" -eq 0 ] || (command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null) || [ -t 0 ]; then
+      if command -v journalctl >/dev/null 2>&1; then
+        out="$(run_as_root journalctl -k -b --no-pager 2>/dev/null || true)"
+      fi
+      if [ -z "$out" ]; then
+        out="$(run_as_root dmesg 2>/dev/null || true)"
+      fi
+    fi
+  fi
+
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+  return 0
+}
+
+# Audita controladores PCI críticos sem driver ativo via lspci -k.
+# Emite linhas "MISSING\t<dev>" ou "OPTIONAL\t<dev>" (quando há módulos no kernel sem bind).
+# Retorna 2 se lspci não estiver disponível.
+audit_pci_drivers() {
+  command -v lspci >/dev/null 2>&1 || return 2
+  LC_ALL=C lspci -k 2>/dev/null | LC_ALL=C awk '
+    /^[0-9a-fA-F]{2,4}:[0-9a-fA-F]{2}\.[0-9a-fA-F]/ {
+      if (act && !drv) {
+        printf "%s\t%s\n", (has_mod ? "OPTIONAL" : "MISSING"), dev;
+      }
+      dev = $0;
+      drv = 0;
+      has_mod = 0;
+      act = (tolower(dev) ~ /network|ethernet|wireless|vga|3d|display|audio|multimedia|sata|raid|non-volatile|bluetooth|communication/) ? 1 : 0;
+      next;
+    }
+    /Kernel driver in use:/ { drv = 1; next; }
+    /Kernel modules:/ { has_mod = 1; next; }
+    END {
+      if (act && !drv) {
+        printf "%s\t%s\n", (has_mod ? "OPTIONAL" : "MISSING"), dev;
+      }
+    }
+  '
+}
+
+# Extrai campo KEY="VALUE" de uma linha de lsblk -P sem usar eval
+_lsblk_field() {
+  local line="$1" key="$2"
+  if [[ "$line" =~ (^|[[:space:]])${key}=\"([^\"]*)\" ]]; then
+    printf '%s' "${BASH_REMATCH[2]}"
+  fi
+}
+
 # Listar discos físicos usando pares chave=valor (suporta espaços em modelos)
 # Formato de saída por linha: NAME SIZE MODEL TRAN (separado por tabulação)
 list_disks() {
@@ -33,8 +136,12 @@ list_disks() {
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       local NAME="" SIZE="" MODEL="" TRAN=""
-      eval "$line" 2>/dev/null || continue
-      [[ "$NAME" =~ ^(loop|zram|ram|fd) ]] && continue
+      NAME="$(_lsblk_field "$line" "NAME")"
+      SIZE="$(_lsblk_field "$line" "SIZE")"
+      MODEL="$(_lsblk_field "$line" "MODEL")"
+      TRAN="$(_lsblk_field "$line" "TRAN")"
+      [[ "$NAME" =~ ^(loop|zram|ram|fd|sr) ]] && continue
+      [[ "$NAME" =~ ^mmcblk[0-9]+boot[0-9]+$ ]] && continue
       [ -n "$NAME" ] || continue
       printf '%s\t%s\t%s\t%s\n' "$NAME" "${SIZE:-desconhecido}" "${MODEL:-Dispositivo Genérico}" "${TRAN:-interno}"
     done < <(lsblk -d -P -o NAME,SIZE,MODEL,TRAN 2>/dev/null)
@@ -43,11 +150,17 @@ list_disks() {
 
 # Exibir discos em tabela formatada
 disks_text() {
-  printf '  %-12s %-10s %-28s %-10s\n' "DISPOSITIVO" "TAMANHO" "MODELO" "INTERFACE"
+  printf '  '; pad_right "DISPOSITIVO" 12; printf ' '; pad_right "TAMANHO" 10; printf ' '; pad_right "MODELO" 28; printf ' '; pad_right "INTERFACE" 10; printf '\n'
   printf '  %-12s %-10s %-28s %-10s\n' "------------" "----------" "----------------------------" "----------"
   while IFS=$'\t' read -r name size model tran; do
     [ -n "$name" ] || continue
-    printf '  %-12s %-10s %-28s %-10s\n' "/dev/$name" "$size" "$model" "$tran"
+    local disp_model
+    disp_model="$(truncate_utf8 "$model" 28)"
+    printf '  '
+    pad_right "/dev/$name" 12; printf ' '
+    pad_right "$size" 10; printf ' '
+    pad_right "$disp_model" 28; printf ' '
+    pad_right "$tran" 10; printf '\n'
   done < <(list_disks)
 }
 
