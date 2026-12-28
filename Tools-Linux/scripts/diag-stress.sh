@@ -14,7 +14,7 @@ source "$HERE/helpers.sh"
 
 COMPONENT="${1:-}"
 DUR="${2:-}"
-DISK_DIR="${3:-.}"
+DISK_DIR="${3:-}"
 
 if [ -z "$COMPONENT" ]; then
   echo "================================================================="
@@ -135,10 +135,10 @@ if __name__ == '__main__':
 
 # --- Disk Stress ---
 start_disk() {
-  # Avoid writing to tmpfs RAM; write to chosen target or current drive
   local target_dir="$DISK_DIR"
-  if [ ! -w "$target_dir" ]; then
-    target_dir="$HOME"
+  if [ -z "$target_dir" ] || [ ! -w "$target_dir" ]; then
+    echo "ERRO: Diretório de teste de disco não selecionado ou sem permissão de escrita." >&2
+    exit 1
   fi
   DISK_TEST_FILE="$target_dir/.diag_stress_io.$$"
 
@@ -214,9 +214,14 @@ get_cpu_temp() {
   fi
 }
 
+if [ "$COMPONENT" = "disk" ] || [ "$COMPONENT" = "all" ]; then
+  DISK_DIR="$(pick_storage_target "$HERE/../.." "$DISK_DIR")" || exit 1
+fi
+
 echo
 echo "================================================================="
 echo "  Iniciando Teste de Estresse: $COMPONENT ($CORES núcleo(s), ${DUR}s)"
+[ -n "$DISK_DIR" ] && echo "  Volume de teste de disco: $DISK_DIR"
 echo "  Pressione Ctrl+C para interromper a qualquer momento."
 echo "================================================================="
 
@@ -225,6 +230,7 @@ case "$COMPONENT" in
   mem)  start_mem ;;
   disk) start_disk ;;
   all)  start_cpu; start_mem; start_disk ;;
+  *)    echo "ERRO: Componente inválido '$COMPONENT'. Use: cpu, mem, disk ou all." >&2; exit 1 ;;
 esac
 
 START_TIME=$(date +%s)

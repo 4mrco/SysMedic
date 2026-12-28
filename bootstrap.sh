@@ -16,7 +16,23 @@ note() { printf '\033[1;33m ! \033[0m %s\n' "$*"; }
 warn() { printf '\033[1;31m[ERRO]\033[0m %s\n' "$*" >&2; }
 
 REPO="4mrco/SysMedic"
-SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
+SOURCE_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
+fi
+
+read_input() {
+  local __var="$1"
+  local __val=""
+  if [ -t 0 ]; then
+    read -r __val || return 1
+  elif [ -r /dev/tty ]; then
+    read -r __val </dev/tty || return 1
+  else
+    return 1
+  fi
+  printf -v "$__var" '%s' "$__val"
+}
 
 download_file() {
   local url="$1" out="$2"
@@ -127,7 +143,10 @@ echo "    2) Em um Pendrive / Armazenamento Externo"
 echo "    3) Configurar nesta pasta atual ($(pwd))"
 echo
 printf '  Selecione uma opção [1-3] > '
-read -r DEST_CHOICE || DEST_CHOICE=1
+if ! read_input DEST_CHOICE; then
+  note "Entrada interativa indisponível (/dev/tty); usando opção padrão 1 (instalação local)."
+  DEST_CHOICE=1
+fi
 
 TARGET_DIR=""
 
@@ -154,7 +173,7 @@ case "$DEST_CHOICE" in
       done
       printf '    0) Digitar outro caminho manualmente\n'
       printf '  Escolha o dispositivo [1-%d] > ' "${#MOUNTS[@]}"
-      read -r M_IDX
+      read_input M_IDX || M_IDX=""
       if [[ "$M_IDX" =~ ^[0-9]+$ ]] && [ "$M_IDX" -ge 1 ] && [ "$M_IDX" -le "${#MOUNTS[@]}" ]; then
         SELECTED_MOUNT="${MOUNTS[$(( M_IDX - 1 ))]}"
         TARGET_DIR="$SELECTED_MOUNT/SysMedic"
@@ -163,7 +182,7 @@ case "$DEST_CHOICE" in
 
     if [ -z "$TARGET_DIR" ]; then
       printf '  Digite o caminho da pasta/pendrive onde deseja instalar > '
-      read -r CUSTOM_PATH
+      read_input CUSTOM_PATH || CUSTOM_PATH=""
       [ -n "$CUSTOM_PATH" ] || { warn "Caminho não fornecido. Cancelando."; exit 1; }
       TARGET_DIR="$CUSTOM_PATH"
     fi

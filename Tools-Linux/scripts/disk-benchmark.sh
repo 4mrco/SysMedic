@@ -8,13 +8,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/helpers.sh"
 
-TARGET_DIR="${1:-.}"
-
-if [ ! -d "$TARGET_DIR" ] || [ ! -w "$TARGET_DIR" ]; then
-  echo "Destino '$TARGET_DIR' não possui permissão de escrita ou não existe."
-  TARGET_DIR="$HOME"
-  echo "Executando benchmark na pasta do usuário: $TARGET_DIR"
-fi
+TARGET_DIR="$(pick_storage_target "$HERE/../.." "${1:-}")" || exit 1
 
 TEST_FILE="$TARGET_DIR/.pendrive_disk_bench.$$"
 

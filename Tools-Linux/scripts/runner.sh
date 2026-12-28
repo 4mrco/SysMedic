@@ -26,19 +26,71 @@ has_display() {
   [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]
 }
 
+is_noexec_mount() {
+  local path="$1"
+  local opts=""
+  if command -v findmnt >/dev/null 2>&1; then
+    opts="$(findmnt -no OPTIONS -T "$path" 2>/dev/null || true)"
+    if [ -n "$opts" ]; then
+      printf '%s\n' "$opts" | tr ',' '\n' | grep -qx "noexec"
+      return $?
+    fi
+  fi
+  return 1
+}
+
+prepare_cache_dir() {
+  local candidates=()
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+    candidates+=("$XDG_RUNTIME_DIR/sysmedic-cache-$EUID")
+  fi
+  candidates+=("/tmp/sysmedic-cache-$EUID")
+  if [ -n "${HOME:-}" ]; then
+    candidates+=("$HOME/.cache/sysmedic-$EUID")
+  fi
+
+  local dir
+  for dir in "${candidates[@]}"; do
+    [ ! -L "$dir" ] || continue
+    mkdir -p -m 700 "$dir" 2>/dev/null || continue
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || continue
+    chmod 700 "$dir" 2>/dev/null || continue
+    if is_noexec_mount "$dir"; then
+      continue
+    fi
+    printf '%s' "$dir"
+    return 0
+  done
+
+  echo "ERRO: Não foi possível criar um diretório de cache executável e seguro para o UID $EUID." >&2
+  return 1
+}
+
 stage_binary() {
   local src="$1"
-  local cachedir="${XDG_RUNTIME_DIR:-/tmp}/pendrive_tools_cache"
-  mkdir -p "$cachedir" 2>/dev/null || cachedir="/tmp/pendrive_tools_cache"
-  mkdir -p "$cachedir"
+  local cachedir
+  cachedir="$(prepare_cache_dir)"
   local bname
   bname="$(basename "$src")"
   local dst="$cachedir/$bname"
 
-  # Fast copy only if dst missing or size/mtime differ
-  if [ ! -f "$dst" ] || [ "$src" -nt "$dst" ]; then
-    cp -f "$src" "$dst"
-    chmod +x "$dst" 2>/dev/null || true
+  # Fast copy only if dst missing, symlink, not owned by us, or src newer/different size
+  local need_copy=0
+  if [ ! -f "$dst" ] || [ -L "$dst" ] || [ ! -O "$dst" ] || [ "$src" -nt "$dst" ]; then
+    need_copy=1
+  else
+    local src_sz dst_sz
+    src_sz="$(stat -c '%s' "$src" 2>/dev/null || echo -1)"
+    dst_sz="$(stat -c '%s' "$dst" 2>/dev/null || echo -2)"
+    [ "$src_sz" != "$dst_sz" ] && need_copy=1
+  fi
+
+  if [ "$need_copy" -eq 1 ]; then
+    local tmp
+    tmp="$(mktemp "$cachedir/.tmp.XXXXXX")"
+    cp -f "$src" "$tmp"
+    chmod 700 "$tmp"
+    mv -f "$tmp" "$dst"
   fi
   printf '%s' "$dst"
 }
@@ -58,12 +110,13 @@ run_binary() {
 
   # Determine if direct execution works on current mount
   local bin_to_run="$target"
-  if [ ! -x "$target" ]; then
+  if [ ! -x "$target" ] || is_noexec_mount "$target"; then
     bin_to_run="$(stage_binary "$target")"
-  else
-    # Test if noexec prevents execution despite +x
-    # We test using a quick probe in a subshell
-    if ! "$target" --help >/dev/null 2>&1 && [ $? -eq 126 ]; then
+  elif ! command -v findmnt >/dev/null 2>&1; then
+    # Fallback probe when findmnt is unavailable
+    local rc=0
+    "$target" --version >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 126 ]; then
       bin_to_run="$(stage_binary "$target")"
     fi
   fi

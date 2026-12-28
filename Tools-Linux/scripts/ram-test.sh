@@ -40,18 +40,28 @@ if ! [[ "$PASSES" =~ ^[0-9]+$ ]] || [ "$PASSES" -le 0 ]; then
   PASSES=1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo
+  echo "  [ERRO] python3 não encontrado. O teste de padrões de RAM requer Python 3." >&2
+  echo "================================================================="
+  if [ -t 0 ] && [ -t 1 ]; then pause_prompt; fi
+  exit 1
+fi
+
 echo
 printf '  Iniciando teste de integridade em %d MB de RAM (%d passada(s))...\n' "$MB" "$PASSES"
-printf '  Padrões testados: 0x55 (01010101), 0xAA (10101010), 0x00, 0xFF, 0x5A, Contador Hex\n'
+printf '  Padrões testados: 0x55 (01010101), 0xAA (10101010), 0x00, 0xFF, 0x5A, Endereço/Contador\n'
 echo "  Pressione Ctrl+C para interromper a qualquer momento."
 echo "  ---------------------------------------------------------------"
 
+PY_RC=0
 python3 -c "
 import sys, time
 
 mb = int(sys.argv[1])
 passes = int(sys.argv[2])
 size = mb * 1024 * 1024
+CHUNK = 8 * 1024 * 1024  # 8 MiB chunks via memoryview (sem pico de 130%)
 
 patterns = [
     ('Padrão 0x55 (Alternado 01010101)', b'\x55'),
@@ -59,7 +69,15 @@ patterns = [
     ('Padrão 0x00 (Todos zeros)',        b'\x00'),
     ('Padrão 0xFF (Todos uns)',          b'\xff'),
     ('Padrão 0x5A (Walking nibbles)',    b'\x5a'),
+    ('Padrão Endereço/Contador',         None),
 ]
+
+try:
+    buf = bytearray(size)
+    mv = memoryview(buf)
+except MemoryError:
+    print(f'     [AVISO] Memória livre insuficiente para alocar {mb}MB. Reduza o tamanho.')
+    sys.exit(2)
 
 total_errors = 0
 t_start = time.time()
@@ -68,37 +86,64 @@ for p in range(1, passes + 1):
     print(f'  >> Passada {p}/{passes}:')
     for name, char in patterns:
         t0 = time.time()
-        # Allocate and fill in memory
-        try:
-            b = bytearray(char * size)
-        except MemoryError:
-            print(f'     [AVISO] Memória livre insuficiente para alocar {mb}MB. Reduza o tamanho.')
-            sys.exit(2)
-        
-        # Verify buffer
-        ref = char * size
-        if b != ref:
-            # Find corrupted offset
-            for i in range(len(b)):
-                if b[i] != char[0]:
-                    print(f'     \033[1;31m[ERRO DE BIT] Falha no byte {i}: Esperado 0x{char[0]:02X}, Obtido 0x{b[i]:02X}\033[0m')
-                    total_errors += 1
-                    break
+        err_found = False
+        if char is not None:
+            ref_chunk = char * min(CHUNK, size)
+            for off in range(0, size, CHUNK):
+                n = min(CHUNK, size - off)
+                mv[off:off + n] = ref_chunk[:n] if n < len(ref_chunk) else ref_chunk
+            for off in range(0, size, CHUNK):
+                n = min(CHUNK, size - off)
+                expected = ref_chunk[:n] if n < len(ref_chunk) else ref_chunk
+                if mv[off:off + n] != expected:
+                    for i in range(n):
+                        if buf[off + i] != char[0]:
+                            print(f'     \033[1;31m[ERRO DE BIT] Falha no byte {off + i}: Esperado 0x{char[0]:02X}, Obtido 0x{buf[off + i]:02X}\033[0m')
+                            total_errors += 1
+                            err_found = True
+                            break
+                    if err_found:
+                        break
         else:
+            base = bytes(range(256))
+            for off in range(0, size, CHUNK):
+                n = min(CHUNK, size - off)
+                seed = (off >> 12) & 0xFF
+                block = (base[seed:] + base[:seed]) * ((n // 256) + 1)
+                mv[off:off + n] = block[:n]
+            for off in range(0, size, CHUNK):
+                n = min(CHUNK, size - off)
+                seed = (off >> 12) & 0xFF
+                expected = ((base[seed:] + base[:seed]) * ((n // 256) + 1))[:n]
+                if mv[off:off + n] != expected:
+                    for i in range(n):
+                        if buf[off + i] != expected[i]:
+                            print(f'     \033[1;31m[ERRO DE END.] Falha no byte {off + i}: Esperado 0x{expected[i]:02X}, Obtido 0x{buf[off + i]:02X}\033[0m')
+                            total_errors += 1
+                            err_found = True
+                            break
+                    if err_found:
+                        break
+
+        if not err_found:
             elapsed = time.time() - t0
             speed = (mb / elapsed) if elapsed > 0 else 0
             print(f'     \033[1;32m[OK]\033[0m {name:<35} ({speed:6.1f} MB/s)')
-        del b
-        del ref
+
+del mv
+del buf
 
 t_total = time.time() - t_start
 print('  ---------------------------------------------------------------')
 if total_errors == 0:
     print(f'  \033[1;32mRESULTADO: Memória Íntegra! 0 erros de bits detectados em {mb} MB ({t_total:.1f}s).\033[0m')
+    sys.exit(0)
 else:
     print(f'  \033[1;31mRESULTADO: ATENÇÃO! {total_errors} erro(s) de bit encontrados na memória RAM!\033[0m')
     print('  Recomenda-se limpar os contatos dos pentes DDR ou substituir o módulo defeituoso.')
-" "$MB" "$PASSES"
+    sys.exit(1)
+" "$MB" "$PASSES" || PY_RC=$?
 
 echo "================================================================="
 if [ -t 0 ] && [ -t 1 ]; then pause_prompt; fi
+exit "$PY_RC"

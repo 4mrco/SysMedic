@@ -1,10 +1,10 @@
 @echo off
 setlocal
-title SysMedic — Bootstrapper e Instalador (Windows)
+title SysMedic - Bootstrapper e Instalador (Windows)
 cd /d "%~dp0"
 
 echo =================================================================
-echo   SysMedic — Instalador e Bootstrapper (Windows)
+echo   SysMedic - Instalador e Bootstrapper (Windows)
 echo =================================================================
 echo.
 

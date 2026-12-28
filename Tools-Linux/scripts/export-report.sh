@@ -21,6 +21,33 @@ echo "  Gerador de Laudo Técnico de Diagnóstico"
 echo "================================================================="
 echo "  Coletando dados e executando validações no hardware..."
 
+SMART_BIN="$HERE/../tools/SmartCtl/smartctl"
+CAN_ROOT=0
+if [ "$EUID" -eq 0 ]; then
+  CAN_ROOT=1
+elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  CAN_ROOT=1
+elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+  echo "  Solicitando permissão de administrador (sudo) para S.M.A.R.T. e logs do kernel..."
+  if sudo -v; then
+    CAN_ROOT=1
+  else
+    echo "  [AVISO] Permissão sudo recusada/indisponível; itens privilegiados serão marcados como não testados."
+  fi
+fi
+
+# Descobre o disco físico de origem do SysMedic para excluí-lo da lista de testes
+ROOT_DEV="$(df -P "$ROOT" 2>/dev/null | awk 'NR==2{print $1}' || true)"
+ORIGIN_DISK=""
+if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+  PKNAME="$(lsblk -no PKNAME "$ROOT_DEV" 2>/dev/null | head -n 1 || true)"
+  if [ -n "$PKNAME" ]; then
+    ORIGIN_DISK="$PKNAME"
+  else
+    ORIGIN_DISK="$(basename "$ROOT_DEV")"
+  fi
+fi
+
 {
 echo "================================================================================"
 echo "                   LAUDO TÉCNICO DE DIAGNÓSTICO DE HARDWARE                     "
@@ -66,20 +93,42 @@ echo "==========================================================================
 # --- Teste A: Armazenamento S.M.A.R.T. ---
 echo
 echo ">> [TESTADO] Integridade dos Discos de Armazenamento (S.M.A.R.T.):"
-SMART_BIN="$HERE/../tools/SmartCtl/smartctl"
 if [ -x "$SMART_BIN" ] || [ -f "$SMART_BIN" ]; then
-  DISKS=( $(lsblk -d -n -o NAME 2>/dev/null | grep -vE "^(zram|loop|ram|fd)" || true) )
-  for d in "${DISKS[@]}"; do
-    DEV="/dev/$d"
-    SMART_HEALTH="$(run_as_root bash "$HERE/runner.sh" "$SMART_BIN" -H "$DEV" 2>&1 || true)"
-    if echo "$SMART_HEALTH" | grep -qiE "PASSED|OK"; then
-      echo "  * $DEV: [APROVADO] Saúde S.M.A.R.T. 100% íntegra (Sem falhas críticas)."
-    elif echo "$SMART_HEALTH" | grep -qiE "FAILED|FAIL"; then
-      echo "  * $DEV: [REPROVADO/ALERTA] Dispositivo reportando falhas de hardware no S.M.A.R.T.!"
-    else
-      echo "  * $DEV: [TESTADO] Informações de saúde S.M.A.R.T. lidas."
+  if [ "$CAN_ROOT" -ne 1 ]; then
+    echo "  * [NÃO TESTADO / SEM PERMISSÃO] Privilégios de root (sudo) indisponíveis para consultar S.M.A.R.T."
+  else
+    DISKS=( $(lsblk -d -n -o NAME 2>/dev/null | grep -vE "^(zram|loop|ram|fd|sr)" || true) )
+    TESTED_DISKS=0
+    for d in "${DISKS[@]}"; do
+      if [ -n "$ORIGIN_DISK" ] && [ "$d" = "$ORIGIN_DISK" ]; then
+        echo "  * /dev/$d: [IGNORADO] Disco de origem do SysMedic."
+        continue
+      fi
+      TESTED_DISKS=1
+      DEV="/dev/$d"
+      SMART_RC=0
+      SMART_HEALTH="$(run_as_root bash "$HERE/runner.sh" "$SMART_BIN" -H "$DEV" 2>&1)" || SMART_RC=$?
+      if (( SMART_RC & 2 )) && printf '%s\n' "$SMART_HEALTH" | grep -qiE "Unknown USB bridge|Specify device type"; then
+        SMART_RC=0
+        SMART_HEALTH="$(run_as_root bash "$HERE/runner.sh" "$SMART_BIN" -d sat -H "$DEV" 2>&1)" || SMART_RC=$?
+      fi
+
+      if printf '%s\n' "$SMART_HEALTH" | grep -qE "SMART overall-health self-assessment test result:[[:space:]]*PASSED|SMART Health Status:[[:space:]]*OK" && ! (( SMART_RC & 8 )); then
+        echo "  * $DEV: [APROVADO] Saúde S.M.A.R.T. íntegra (Sem falhas críticas)."
+      elif printf '%s\n' "$SMART_HEALTH" | grep -qE "SMART overall-health self-assessment test result:[[:space:]]*FAILED|SMART Health Status:.*(FAILED|FAILING|BAD)" || (( SMART_RC & 8 )); then
+        echo "  * $DEV: [REPROVADO/ALERTA] Dispositivo reportando falhas de hardware no S.M.A.R.T.!"
+      elif (( SMART_RC & 2 )) || printf '%s\n' "$SMART_HEALTH" | grep -qiE "Permission denied|No medium found|Open device.*failed|Unable to detect device type"; then
+        echo "  * $DEV: [NÃO TESTADO / SEM ACESSO] Não foi possível abrir o dispositivo via S.M.A.R.T. (código $SMART_RC)."
+      elif (( SMART_RC & 1 )); then
+        echo "  * $DEV: [NÃO TESTADO] Erro de execução ao consultar S.M.A.R.T. (código $SMART_RC)."
+      else
+        echo "  * $DEV: [INCONCLUSIVO] Resposta S.M.A.R.T. sem veredito padrão (código $SMART_RC)."
+      fi
+    done
+    if [ "$TESTED_DISKS" -eq 0 ]; then
+      echo "  * [NÃO TESTADO] Nenhum disco interno/alvo encontrado (excluídos sr* e disco de origem)."
     fi
-  done
+  fi
 else
   echo "  [NÃO EXECUTADO] Binário smartctl não encontrado."
 fi
@@ -87,36 +136,65 @@ fi
 # --- Teste B: Bateria (Laptops) ---
 echo
 echo ">> [TESTADO] Saúde e Desgaste da Bateria:"
-if [ -d /sys/class/power_supply/BAT0 ]; then
-  D_DESIGN=$(cat /sys/class/power_supply/BAT0/energy_full_design 2>/dev/null || cat /sys/class/power_supply/BAT0/charge_full_design 2>/dev/null || echo 0)
-  D_FULL=$(cat /sys/class/power_supply/BAT0/energy_full 2>/dev/null || cat /sys/class/power_supply/BAT0/charge_full 2>/dev/null || echo 0)
-  CYCLES=$(cat /sys/class/power_supply/BAT0/cycle_count 2>/dev/null || echo "N/A")
-  if [ "$D_DESIGN" -gt 0 ] 2>/dev/null; then
-    HPCT=$(awk -v f="$D_FULL" -v d="$D_DESIGN" 'BEGIN{printf "%.1f", (f/d)*100}')
-    WPCT=$(awk -v h="$HPCT" 'BEGIN{printf "%.1f", 100-h}')
-    echo "  * Estado: [APROVADO] Bateria testada com $HPCT% de saúde (Desgaste: $WPCT% | Ciclos: $CYCLES)."
+FOUND_BAT=0
+for bat in /sys/class/power_supply/*; do
+  [ -d "$bat" ] || continue
+  BAT_TYPE="$(cat "$bat/type" 2>/dev/null || true)"
+  [ "$BAT_TYPE" = "Battery" ] || continue
+  BAT_SCOPE="$(cat "$bat/scope" 2>/dev/null || true)"
+  [ "$BAT_SCOPE" = "Device" ] && continue
+  FOUND_BAT=1
+  BAT_NAME="$(basename "$bat")"
+  D_DESIGN="$(cat "$bat/energy_full_design" 2>/dev/null || cat "$bat/charge_full_design" 2>/dev/null || echo 0)"
+  D_FULL="$(cat "$bat/energy_full" 2>/dev/null || cat "$bat/charge_full" 2>/dev/null || echo 0)"
+  CYCLES="$(cat "$bat/cycle_count" 2>/dev/null || echo "N/A")"
+  if [[ "$D_DESIGN" =~ ^[0-9]+$ ]] && [ "$D_DESIGN" -gt 0 ] && [[ "$D_FULL" =~ ^[0-9]+$ ]]; then
+    HPCT="$(LC_NUMERIC=C awk -v f="$D_FULL" -v d="$D_DESIGN" 'BEGIN{printf "%.1f", (f/d)*100}')"
+    WPCT="$(LC_NUMERIC=C awk -v h="$HPCT" 'BEGIN{w=100-h; if (w<0) w=0; printf "%.1f", w}')"
+    HEALTH_INT="$(LC_NUMERIC=C awk -v h="$HPCT" 'BEGIN{printf "%d", h}')"
+    if [ "$HEALTH_INT" -lt 60 ]; then
+      BAT_STATUS="[ALERTA]"
+    elif [ "$HEALTH_INT" -lt 80 ]; then
+      BAT_STATUS="[ATENÇÃO]"
+    else
+      BAT_STATUS="[APROVADO]"
+    fi
+    echo "  * $BAT_NAME: $BAT_STATUS Saúde de ${HPCT}% (Desgaste: ${WPCT}% | Ciclos: $CYCLES)."
   else
-    echo "  * Bateria identificada no sistema, métricas lidas."
+    echo "  * $BAT_NAME: [NÃO TESTADO] Bateria identificada, mas métricas de capacidade indisponíveis (Ciclos: $CYCLES)."
   fi
-else
-  echo "  * [DISPENSADO] Computador Desktop / Sem bateria conectada à placa-mãe."
+done
+if [ "$FOUND_BAT" -eq 0 ]; then
+  echo "  * [DISPENSADO] Computador Desktop / Sem bateria de sistema conectada à placa-mãe."
 fi
 
 # --- Teste C: Falhas Críticas de Hardware nos Registros (MCE / PCIe / I/O) ---
 echo
 echo ">> [TESTADO] Varredura de Falhas e Erros Críticos de Hardware nos Logs:"
 JOURNAL_DATA="$(journalctl -k -b --no-pager 2>/dev/null || true)"
-HW_ERR_COUNT=0
-if [ -n "$JOURNAL_DATA" ]; then
-  HW_MATCHES="$(echo "$JOURNAL_DATA" | grep -iE "mce: \[hardware error\]|buffer I/O error|GPU HANG|AER:.*Uncorrected" || true)"
-  if [ -n "$HW_MATCHES" ]; then
-    HW_ERR_COUNT="$(echo "$HW_MATCHES" | wc -l)"
-  fi
+if [ -z "$JOURNAL_DATA" ] && [ "$CAN_ROOT" -eq 1 ]; then
+  JOURNAL_DATA="$(run_as_root journalctl -k -b --no-pager 2>/dev/null || true)"
 fi
-if [ "$HW_ERR_COUNT" -eq 0 ]; then
-  echo "  * Resultado: [APROVADO] Zero falhas de processador (MCE), barramento PCIe ou erros de disco no boot atual."
+if [ -z "$JOURNAL_DATA" ]; then
+  JOURNAL_DATA="$(dmesg 2>/dev/null || true)"
+fi
+if [ -z "$JOURNAL_DATA" ] && [ "$CAN_ROOT" -eq 1 ]; then
+  JOURNAL_DATA="$(run_as_root dmesg 2>/dev/null || true)"
+fi
+
+if [ -z "$JOURNAL_DATA" ]; then
+  echo "  * Resultado: [NÃO TESTADO / SEM PERMISSÃO] Logs do kernel indisponíveis ou restritos (journalctl/dmesg vazio)."
 else
-  echo "  * Resultado: [ALERTA] Foram encontrados $HW_ERR_COUNT registros de anomalias no log do sistema!"
+  HW_ERR_COUNT=0
+  HW_MATCHES="$(printf '%s\n' "$JOURNAL_DATA" | grep -iE "mce: \[hardware error\]|buffer I/O error|GPU HANG|AER:.*Uncorrected" || true)"
+  if [ -n "$HW_MATCHES" ]; then
+    HW_ERR_COUNT="$(printf '%s\n' "$HW_MATCHES" | wc -l)"
+  fi
+  if [ "$HW_ERR_COUNT" -eq 0 ]; then
+    echo "  * Resultado: [APROVADO] Zero falhas de processador (MCE), barramento PCIe ou erros de disco no boot atual."
+  else
+    echo "  * Resultado: [ALERTA] Foram encontrados $HW_ERR_COUNT registros de anomalias no log do sistema!"
+  fi
 fi
 
 # --- Teste D: Conectividade e Interfaces de Rede ---

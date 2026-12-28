@@ -94,3 +94,140 @@ pick_disk() {
     return 0
   fi
 }
+
+# Retorna o ponto de montagem de um caminho existente
+path_mountpoint() {
+  local p="$1"
+  if command -v findmnt >/dev/null 2>&1; then
+    findmnt -no TARGET -T "$p" 2>/dev/null || df -P "$p" 2>/dev/null | awk 'NR==2{print $6}'
+  else
+    df -P "$p" 2>/dev/null | awk 'NR==2{print $6}'
+  fi
+}
+
+# Seleciona um diretório alvo seguro para testes de escrita em disco (benchmark/estresse),
+# evitando gravar silenciosamente no próprio pendrive onde o SysMedic reside.
+# Uso: TARGET="$(pick_storage_target "$HERE/../.." "${1:-}")"
+pick_storage_target() {
+  local sysmedic_root="$1"
+  local requested="${2:-}"
+  local sys_mount=""
+  sys_mount="$(path_mountpoint "$sysmedic_root")"
+
+  # Caminho explícito e diferente de "."
+  if [ -n "$requested" ] && [ "$requested" != "." ]; then
+    local req_real=""
+    local req_mount=""
+    if [ -d "$requested" ]; then
+      req_real="$(cd "$requested" 2>/dev/null && pwd || echo "$requested")"
+      req_mount="$(path_mountpoint "$req_real")"
+      if [ -n "$sys_mount" ] && [ "$req_mount" = "$sys_mount" ]; then
+        if [ -t 0 ] && [ -t 1 ]; then
+          printf '  \033[1;33m[AVISO]\033[0m O diretório "%s" está no mesmo volume do SysMedic (%s).\n' "$req_real" "$sys_mount" >&2
+          printf '  Gravar aqui pode desgastar ou medir o pendrive do técnico em vez do disco alvo.\n' >&2
+          printf '  Deseja continuar mesmo assim? [s/N] > ' >&2
+          read -r confirm
+          case "$confirm" in
+            s|S|sim|SIM|y|Y|yes|YES) ;;
+            *) echo "  Operação cancelada." >&2; return 1 ;;
+          esac
+        else
+          echo "ERRO: Recusando gravar automaticamente no volume do SysMedic ($sys_mount). Informe um diretório de disco local." >&2
+          return 1
+        fi
+      fi
+      printf '%s' "$req_real"
+      return 0
+    fi
+    echo "ERRO: Diretório alvo não existe: $requested" >&2
+    return 1
+  fi
+
+  # Listar partições/montagens locais graváveis (exclui tmpfs, squashfs, boot, etc.)
+  local mounts=()
+  local labels=()
+  if command -v lsblk >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      local m_name="" m_mp="" m_fs="" m_tran=""
+      read -r m_name m_mp m_fs m_tran <<<"$line"
+      [ -n "$m_mp" ] || continue
+      case "$m_fs" in
+        ""|tmpfs|devtmpfs|squashfs|ramfs|proc|sysfs|efivarfs|swap|iso9660) continue ;;
+      esac
+      case "$m_mp" in
+        /boot|/boot/*|/snap/*|/var/lib/snapd/*|/sys/*|/proc/*|/dev/*) continue ;;
+      esac
+      [ -d "$m_mp" ] && [ -w "$m_mp" ] || continue
+      local tag=""
+      if [ -n "$sys_mount" ] && [ "$m_mp" = "$sys_mount" ]; then
+        tag=" [PENDRIVE SYSMEDIC]"
+      fi
+      mounts+=("$m_mp")
+      labels+=("/dev/$m_name -> $m_mp ($m_fs${m_tran:+, $m_tran})$tag")
+    done < <(lsblk -rn -o NAME,MOUNTPOINT,FSTYPE,TRAN 2>/dev/null || true)
+  fi
+
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    echo "ERRO: Nenhum diretório alvo explícito fornecido (recusando gravar em '.' / pendrive do técnico)." >&2
+    if [ "${#labels[@]}" -gt 0 ]; then
+      echo "  Montagens locais graváveis detectadas:" >&2
+      for lbl in "${labels[@]}"; do
+        echo "    - $lbl" >&2
+      done
+    fi
+    return 1
+  fi
+
+  echo >&2
+  echo "  Selecione o volume/diretório alvo para o teste de escrita em disco:" >&2
+  if [ "${#mounts[@]}" -gt 0 ]; then
+    for i in "${!mounts[@]}"; do
+      printf '    %d) %s\n' "$(( i + 1 ))" "${labels[$i]}" >&2
+    done
+    printf '    0) Digitar outro caminho manualmente\n' >&2
+    printf '  Escolha uma opção [1-%d ou 0, Enter para cancelar] > ' "${#mounts[@]}" >&2
+    read -r idx
+    [ -n "$idx" ] || { echo "  Operação cancelada." >&2; return 1; }
+    local chosen=""
+    if [ "$idx" = "0" ]; then
+      printf '  Digite o caminho do diretório alvo > ' >&2
+      read -r chosen
+    elif [[ "$idx" =~ ^[0-9]+$ ]] && [ "$idx" -ge 1 ] && [ "$idx" -le "${#mounts[@]}" ]; then
+      chosen="${mounts[$(( idx - 1 ))]}"
+    else
+      echo "  Opção inválida." >&2
+      return 1
+    fi
+    [ -n "$chosen" ] && [ -d "$chosen" ] && [ -w "$chosen" ] || { echo "  Diretório inválido ou sem permissão de escrita." >&2; return 1; }
+    local chosen_mount=""
+    chosen_mount="$(path_mountpoint "$chosen")"
+    if [ -n "$sys_mount" ] && [ "$chosen_mount" = "$sys_mount" ]; then
+      printf '  \033[1;33m[AVISO]\033[0m "%s" está no mesmo volume do SysMedic (%s). Confirmar gravação? [s/N] > ' "$chosen" "$sys_mount" >&2
+      read -r confirm
+      case "$confirm" in
+        s|S|sim|SIM|y|Y|yes|YES) ;;
+        *) echo "  Operação cancelada." >&2; return 1 ;;
+      esac
+    fi
+    printf '%s' "$chosen"
+    return 0
+  else
+    printf '  Nenhuma montagem local gravável listada automaticamente.\n' >&2
+    printf '  Digite o caminho do diretório alvo (Enter para cancelar) > ' >&2
+    read -r chosen
+    [ -n "$chosen" ] && [ -d "$chosen" ] && [ -w "$chosen" ] || { echo "  Operação cancelada ou diretório sem permissão de escrita." >&2; return 1; }
+    local chosen_mount=""
+    chosen_mount="$(path_mountpoint "$chosen")"
+    if [ -n "$sys_mount" ] && [ "$chosen_mount" = "$sys_mount" ]; then
+      printf '  \033[1;33m[AVISO]\033[0m "%s" está no mesmo volume do SysMedic (%s). Confirmar gravação? [s/N] > ' "$chosen" "$sys_mount" >&2
+      read -r confirm
+      case "$confirm" in
+        s|S|sim|SIM|y|Y|yes|YES) ;;
+        *) echo "  Operação cancelada." >&2; return 1 ;;
+      esac
+    fi
+    printf '%s' "$chosen"
+    return 0
+  fi
+}
