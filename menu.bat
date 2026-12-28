@@ -1,10 +1,14 @@
 @echo off
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 title SysMedic - Diagnostico e Manutencao (Windows)
 
 :: Define base directory
 set "BASE=%~dp0"
 if "%BASE:~-1%"=="\" set "BASE=%BASE:~0,-1%"
+
+:: Effective system architecture (handles WOW64 on x64 and ARM64)
+set "SYS_ARCH=%PROCESSOR_ARCHITECTURE%"
+if defined PROCESSOR_ARCHITEW6432 set "SYS_ARCH=%PROCESSOR_ARCHITEW6432%"
 
 if not exist "%BASE%\Laudos" mkdir "%BASE%\Laudos"
 
@@ -35,6 +39,7 @@ echo   13) Bootstrapper     - Instalar no Sistema / Pendrive / Auditar Ferrament
 echo    0) Sair
 echo.
 echo =================================================================
+set "CHOICE="
 set /p "CHOICE=  Escolha uma opcao [0-13] > "
 
 if "%CHOICE%"=="1" goto CPUZ
@@ -57,110 +62,236 @@ echo   Opcao invalida.
 timeout /t 1 >nul
 goto MENU
 
+:LAUNCH_EXE
+echo   Iniciando %~1...
+start "" /D "%~3" "%~2"
+if not errorlevel 1 exit /b 0
+echo.
+echo   [ERRO] Nao foi possivel iniciar %~1.
+echo   Possiveis causas:
+echo     - Elevacao UAC recusada ou bloqueada por politica do sistema
+echo     - SmartScreen ou antivirus bloqueando o executavel
+echo     - SysMedic em unidade de rede mapeada inacessivel ao token elevado
+echo.
+pause
+exit /b 1
+
 :BOOTSTRAP
 cls
-if exist "%BASE%\bootstrap.bat" (
-  call "%BASE%\bootstrap.bat"
-) else (
-  echo   bootstrap.bat nao encontrado na pasta raiz.
-  pause
-)
+if not exist "%BASE%\bootstrap.bat" goto BOOTSTRAP_MISSING
+call "%BASE%\bootstrap.bat"
+goto MENU
+
+:BOOTSTRAP_MISSING
+echo   bootstrap.bat nao encontrado na pasta raiz.
+pause
 goto MENU
 
 :CPUZ
-if not exist "%BASE%\Tools\CPU-Z\cpuz.exe" (
-  echo.
-  echo   [AVISO] CPU-Z nao encontrado em: Tools\CPU-Z\cpuz.exe
-  echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
-  echo.
-  pause
-  goto MENU
+set "CPUZ_DIR=%BASE%\Tools\CPU-Z"
+set "CPUZ_EXE="
+if /i "%SYS_ARCH%"=="x86" (
+  for %%E in (cpuz.exe cpuz_x32.exe cpuz_x64.exe) do call :FIND_FIRST CPUZ_EXE "%CPUZ_DIR%\%%E"
+) else (
+  for %%E in (cpuz.exe cpuz_x64.exe cpuz_x32.exe) do call :FIND_FIRST CPUZ_EXE "%CPUZ_DIR%\%%E"
 )
-echo   Iniciando CPU-Z...
-start "" "%BASE%\Tools\CPU-Z\cpuz.exe"
+if not defined CPUZ_EXE goto CPUZ_MISSING
+call :LAUNCH_EXE "CPU-Z" "%CPUZ_EXE%" "%CPUZ_DIR%"
+goto MENU
+
+:CPUZ_MISSING
+echo.
+echo   [AVISO] CPU-Z nao encontrado em: Tools\CPU-Z\cpuz.exe
+echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
+echo.
+pause
 goto MENU
 
 :HWMON
-if not exist "%BASE%\Tools\HWMonitor\HWMonitor.exe" (
-  echo.
-  echo   [AVISO] HWMonitor nao encontrado em: Tools\HWMonitor\HWMonitor.exe
-  echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
-  echo.
-  pause
-  goto MENU
+set "HWM_DIR=%BASE%\Tools\HWMonitor"
+set "HWM_EXE="
+if /i "%SYS_ARCH%"=="x86" (
+  for %%E in (HWMonitor.exe HWMonitor_x32.exe HWMonitor_x64.exe) do call :FIND_FIRST HWM_EXE "%HWM_DIR%\%%E"
+) else (
+  for %%E in (HWMonitor.exe HWMonitor_x64.exe HWMonitor_x32.exe) do call :FIND_FIRST HWM_EXE "%HWM_DIR%\%%E"
 )
-echo   Iniciando HWMonitor...
-start "" "%BASE%\Tools\HWMonitor\HWMonitor.exe"
+if not defined HWM_EXE goto HWMON_MISSING
+call :LAUNCH_EXE "HWMonitor" "%HWM_EXE%" "%HWM_DIR%"
 goto MENU
+
+:HWMON_MISSING
+echo.
+echo   [AVISO] HWMonitor nao encontrado em: Tools\HWMonitor\HWMonitor.exe
+echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
+echo.
+pause
+goto MENU
+
+:FIND_FIRST
+if defined %~1 exit /b 0
+if exist "%~2" set "%~1=%~2"
+exit /b 0
 
 :DISKINFO
 set "CDI_DIR="
 set "CDI_EXE="
-if exist "%BASE%\Tools\CrystalDiskInfo\DiskInfo64.exe" (
-  set "CDI_DIR=%BASE%\Tools\CrystalDiskInfo"
-  set "CDI_EXE=%BASE%\Tools\CrystalDiskInfo\DiskInfo64.exe"
-) else if exist "%BASE%\Tools\DiskInfo64.exe" (
-  set "CDI_DIR=%BASE%\Tools"
-  set "CDI_EXE=%BASE%\Tools\DiskInfo64.exe"
+set "CDI_INCOMPLETE_DIR="
+set "CDI_INCOMPLETE_EXE="
+if /i "%SYS_ARCH%"=="ARM64" (
+  set "CDI_CANDS=DiskInfoA64.exe DiskInfoA64S.exe DiskInfoA64A.exe DiskInfoA64K.exe DiskInfo64.exe DiskInfo64S.exe DiskInfo64A.exe DiskInfo64K.exe DiskInfo32.exe DiskInfo32S.exe DiskInfo32A.exe DiskInfo32K.exe"
+) else if /i "%SYS_ARCH%"=="x86" (
+  set "CDI_CANDS=DiskInfo32.exe DiskInfo32S.exe DiskInfo32A.exe DiskInfo32K.exe"
+) else (
+  set "CDI_CANDS=DiskInfo64.exe DiskInfo64S.exe DiskInfo64A.exe DiskInfo64K.exe DiskInfo32.exe DiskInfo32S.exe DiskInfo32A.exe DiskInfo32K.exe"
+)
+
+call :CHECK_CDI_DIR "%BASE%\Tools\CrystalDiskInfo"
+if not defined CDI_EXE if exist "%BASE%\Tools\CrystalDiskInfo" (
+  for /d %%D in ("%BASE%\Tools\CrystalDiskInfo\CrystalDiskInfo*") do call :CHECK_CDI_DIR "%%~fD"
 )
 if not defined CDI_EXE (
-  echo.
-  echo   [AVISO] CrystalDiskInfo nao encontrado em: Tools\CrystalDiskInfo\DiskInfo64.exe
-  echo   Consulte Tools\README.txt ou execute o Bootstrapper ^(Opcao 13^).
-  echo.
-  pause
-  goto MENU
+  for /d %%D in ("%BASE%\Tools\CrystalDiskInfo*") do call :CHECK_CDI_DIR "%%~fD"
 )
-if not exist "%CDI_DIR%\CdiResource" (
-  echo.
-  echo   [ERRO] Pasta CdiResource nao encontrada em: %CDI_DIR%\CdiResource
-  echo   O CrystalDiskInfo exige a pasta CdiResource ^(HTML/temas/idiomas^) junto ao DiskInfo64.exe.
-  echo   Extraia o ZIP portatil completo do CrystalDiskInfo em: Tools\CrystalDiskInfo\
-  echo.
-  pause
-  goto MENU
-)
-echo   Iniciando CrystalDiskInfo...
-start "" /D "%CDI_DIR%" "%CDI_EXE%"
+if not defined CDI_EXE call :CHECK_CDI_DIR "%BASE%\Tools"
+
+if defined CDI_EXE goto CDI_READY
+if defined CDI_INCOMPLETE_EXE goto CDI_NO_RESOURCE
+
+echo.
+echo   [AVISO] CrystalDiskInfo nao encontrado em: Tools\CrystalDiskInfo\
+echo   Consulte Tools\README.txt ou execute o Bootstrapper ^(Opcao 13^).
+echo.
+pause
 goto MENU
+
+:CDI_READY
+call :LAUNCH_EXE "CrystalDiskInfo" "%CDI_EXE%" "%CDI_DIR%"
+goto MENU
+
+:CDI_NO_RESOURCE
+echo.
+echo   [ERRO] Pasta CdiResource nao encontrada junto ao CrystalDiskInfo.
+echo   Pasta verificada: "%CDI_INCOMPLETE_DIR%"
+echo   O CrystalDiskInfo exige a pasta CdiResource ^(HTML/temas/idiomas^) junto ao executavel.
+echo   Extraia o ZIP portatil completo do CrystalDiskInfo em: Tools\CrystalDiskInfo\
+echo.
+pause
+goto MENU
+
+:CHECK_CDI_DIR
+if defined CDI_EXE exit /b 0
+if not exist "%~1" exit /b 0
+for %%E in (%CDI_CANDS%) do call :TRY_CDI_EXE "%~1" "%%E"
+exit /b 0
+
+:TRY_CDI_EXE
+if defined CDI_EXE exit /b 0
+if not exist "%~1\%~2" exit /b 0
+if exist "%~1\CdiResource" (
+  set "CDI_DIR=%~1"
+  set "CDI_EXE=%~1\%~2"
+  exit /b 0
+)
+if not defined CDI_INCOMPLETE_EXE (
+  set "CDI_INCOMPLETE_DIR=%~1"
+  set "CDI_INCOMPLETE_EXE=%~1\%~2"
+)
+exit /b 0
 
 :DISKMARK
-if not exist "%BASE%\Tools\CrystalDiskMark8\DiskMark64.exe" (
-  echo.
-  echo   [AVISO] CrystalDiskMark nao encontrado em: Tools\CrystalDiskMark8\DiskMark64.exe
-  echo   Consulte Tools\README.txt ou execute o Bootstrapper (Opcao 13).
-  echo.
-  pause
-  goto MENU
+set "CDM_DIR="
+set "CDM_EXE="
+if /i "%SYS_ARCH%"=="ARM64" (
+  set "CDM_CANDS=DiskMarkA64.exe DiskMarkA64S.exe DiskMarkA64A.exe DiskMarkA64K.exe DiskMark64.exe DiskMark64S.exe DiskMark64A.exe DiskMark64K.exe DiskMark32.exe DiskMark32S.exe DiskMark32A.exe DiskMark32K.exe"
+) else if /i "%SYS_ARCH%"=="x86" (
+  set "CDM_CANDS=DiskMark32.exe DiskMark32S.exe DiskMark32A.exe DiskMark32K.exe"
+) else (
+  set "CDM_CANDS=DiskMark64.exe DiskMark64S.exe DiskMark64A.exe DiskMark64K.exe DiskMark32.exe DiskMark32S.exe DiskMark32A.exe DiskMark32K.exe"
 )
-echo   Iniciando CrystalDiskMark...
-start "" "%BASE%\Tools\CrystalDiskMark8\DiskMark64.exe"
+
+call :CHECK_CDM_DIR "%BASE%\Tools\CrystalDiskMark"
+if not defined CDM_EXE (
+  for /d %%D in ("%BASE%\Tools\CrystalDiskMark*") do call :CHECK_CDM_DIR "%%~fD"
+)
+if not defined CDM_EXE (
+  for /d %%D in ("%BASE%\Tools\CrystalDiskMark*") do (
+    for /d %%S in ("%%~fD\CrystalDiskMark*") do call :CHECK_CDM_DIR "%%~fS"
+  )
+)
+if not defined CDM_EXE goto DISKMARK_MISSING
+call :LAUNCH_EXE "CrystalDiskMark" "%CDM_EXE%" "%CDM_DIR%"
 goto MENU
+
+:DISKMARK_MISSING
+echo.
+echo   [AVISO] CrystalDiskMark nao encontrado em: Tools\CrystalDiskMark8\ ou Tools\CrystalDiskMark*\
+echo   Consulte Tools\README.txt ou execute o Bootstrapper ^(Opcao 13^).
+echo.
+pause
+goto MENU
+
+:CHECK_CDM_DIR
+if defined CDM_EXE exit /b 0
+if not exist "%~1" exit /b 0
+for %%E in (%CDM_CANDS%) do call :TRY_CDM_EXE "%~1" "%%E"
+exit /b 0
+
+:TRY_CDM_EXE
+if defined CDM_EXE exit /b 0
+if not exist "%~1\%~2" exit /b 0
+set "CDM_DIR=%~1"
+set "CDM_EXE=%~1\%~2"
+exit /b 0
 
 :WIZTREE
-if not exist "%BASE%\Tools\WizTree64.exe" (
-  echo.
-  echo   [AVISO] WizTree nao encontrado em: Tools\WizTree64.exe
-  echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
-  echo.
-  pause
-  goto MENU
+set "WIZ_DIR="
+set "WIZ_EXE="
+if /i "%SYS_ARCH%"=="x86" (
+  set "WIZ_CANDS=WizTree.exe WizTree64.exe"
+) else (
+  set "WIZ_CANDS=WizTree64.exe WizTree.exe"
 )
-echo   Iniciando WizTree...
-start "" "%BASE%\Tools\WizTree64.exe"
+for %%E in (%WIZ_CANDS%) do call :TRY_WIZ_EXE "%BASE%\Tools" "%%E"
+for %%E in (%WIZ_CANDS%) do call :TRY_WIZ_EXE "%BASE%\Tools\WizTree" "%%E"
+if not defined WIZ_EXE goto WIZTREE_MISSING
+call :LAUNCH_EXE "WizTree" "%WIZ_EXE%" "%WIZ_DIR%"
 goto MENU
 
+:WIZTREE_MISSING
+echo.
+echo   [AVISO] WizTree nao encontrado em: Tools\WizTree64.exe
+echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
+echo.
+pause
+goto MENU
+
+:TRY_WIZ_EXE
+if defined WIZ_EXE exit /b 0
+if not exist "%~1\%~2" exit /b 0
+set "WIZ_DIR=%~1"
+set "WIZ_EXE=%~1\%~2"
+exit /b 0
+
 :AIDA64
-if not exist "%BASE%\Tools\AIDA64 Extreme\aida64.exe" (
-  echo.
-  echo   [AVISO] AIDA64 Extreme nao encontrado em: Tools\AIDA64 Extreme\aida64.exe
-  echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
-  echo.
-  pause
-  goto MENU
+set "AIDA_DIR="
+set "AIDA_EXE="
+if exist "%BASE%\Tools\AIDA64 Extreme\aida64.exe" (
+  set "AIDA_DIR=%BASE%\Tools\AIDA64 Extreme"
+  set "AIDA_EXE=%BASE%\Tools\AIDA64 Extreme\aida64.exe"
+) else if exist "%BASE%\Tools\AIDA64\aida64.exe" (
+  set "AIDA_DIR=%BASE%\Tools\AIDA64"
+  set "AIDA_EXE=%BASE%\Tools\AIDA64\aida64.exe"
 )
-echo   Iniciando AIDA64 Extreme...
-start "" "%BASE%\Tools\AIDA64 Extreme\aida64.exe"
+if not defined AIDA_EXE goto AIDA64_MISSING
+call :LAUNCH_EXE "AIDA64 Extreme" "%AIDA_EXE%" "%AIDA_DIR%"
+goto MENU
+
+:AIDA64_MISSING
+echo.
+echo   [AVISO] AIDA64 Extreme nao encontrado em: Tools\AIDA64 Extreme\aida64.exe
+echo   Consulte Tools\README.txt para orientacoes de como adicionar a ferramenta.
+echo.
+pause
 goto MENU
 
 :BATTERY
@@ -170,7 +301,7 @@ echo   Diagnostico de Saude e Desgaste da Bateria (Windows)
 echo =================================================================
 echo.
 powershell -NoProfile -Command ^
-  "$b = Get-CimInstance Win32_Battery; if ($b) { $b | Select-Object Name, DeviceID, EstimatedChargeRemaining, BatteryStatus | Format-List; powercfg /batteryreport /output '%BASE%\Laudos\battery_report.html'; Write-Host 'Relatorio HTML completo gerado em Laudos\battery_report.html' -ForegroundColor Green } else { Write-Host 'Nenhuma bateria encontrada (Computador Desktop).' -ForegroundColor Yellow }"
+  "$b = Get-CimInstance Win32_Battery; if ($b) { $b | Select-Object Name, DeviceID, EstimatedChargeRemaining, BatteryStatus | Format-List; $out = Join-Path $env:BASE 'Laudos\battery_report.html'; & powercfg /batteryreport /output $out; if ($LASTEXITCODE -eq 0) { Write-Host ('Relatorio HTML completo gerado em: ' + $out) -ForegroundColor Green } else { Write-Host ('[AVISO] powercfg retornou codigo ' + $LASTEXITCODE + '. Tente executar como Administrador.') -ForegroundColor Yellow } } else { Write-Host 'Nenhuma bateria encontrada (Computador Desktop).' -ForegroundColor Yellow }"
 echo =================================================================
 echo.
 pause
@@ -224,6 +355,7 @@ echo.
 echo   1) Iniciar Diagnostico de Memoria do Windows (Reinicia o PC)
 echo   2) Voltar
 echo.
+set "RAM_OPT="
 set /p "RAM_OPT=  Escolha [1-2] > "
 if "%RAM_OPT%"=="1" (
   echo   Iniciando agendamento do Diagnostico de Memoria...
@@ -238,7 +370,7 @@ echo   Gerador de Laudo Tecnico (Windows)
 echo =================================================================
 echo   Coletando dados e compilando diagnostico...
 powershell -NoProfile -Command ^
-  "$dateSlug = (Get-Date).ToString('yyyyMMdd_HHmmss'); $out = '%BASE%\Laudos\Laudo_' + $env:COMPUTERNAME + '_' + $dateSlug + '.txt'; & { Write-Output '================================================================================'; Write-Output '                   LAUDO TECNICO DE DIAGNOSTICO DE HARDWARE'; Write-Output '================================================================================'; Write-Output ('Data/Hora: ' + (Get-Date).ToString('dd/MM/yyyy HH:mm:ss')); Write-Output ('Computador: ' + $env:COMPUTERNAME); Write-Output ''; Write-Output '--------------------------------------------------------------------------------'; Write-Output '1. INVENTARIO DO SISTEMA'; Write-Output '--------------------------------------------------------------------------------'; Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model | Format-List | Out-String; Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, MaxClockSpeed | Format-List | Out-String; Get-CimInstance Win32_DiskDrive | Select-Object Model, Size, Status | Format-List | Out-String; Write-Output '--------------------------------------------------------------------------------'; Write-Output '2. O QUE FOI EFETIVAMENTE TESTADO'; Write-Output '--------------------------------------------------------------------------------'; $errs = Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 }; if ($errs) { Write-Output '[ALERTA] Dispositivos com erro de driver identificados.' } else { Write-Output '[APROVADO] Gerenciador de dispositivos 100%% operacional sem erros.' }; Write-Output '================================================================================'; Write-Output 'Assinatura do Tecnico: ___________________________'; } | Out-File -FilePath $out -Encoding utf8; Write-Host ('Laudo gerado com sucesso em: ' + $out) -ForegroundColor Green"
+  "$dateSlug = (Get-Date).ToString('yyyyMMdd_HHmmss'); $safeHost = ($env:COMPUTERNAME -replace '[^A-Za-z0-9._-]', '_'); $out = Join-Path $env:BASE ('Laudos\Laudo_' + $safeHost + '_' + $dateSlug + '.txt'); try { & { Write-Output '================================================================================'; Write-Output '                   LAUDO TECNICO DE DIAGNOSTICO DE HARDWARE'; Write-Output '================================================================================'; Write-Output ('Data/Hora: ' + (Get-Date).ToString('dd/MM/yyyy HH:mm:ss')); Write-Output ('Computador: ' + $env:COMPUTERNAME); Write-Output ''; Write-Output '--------------------------------------------------------------------------------'; Write-Output '1. INVENTARIO DO SISTEMA'; Write-Output '--------------------------------------------------------------------------------'; Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model | Format-List | Out-String; Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, MaxClockSpeed | Format-List | Out-String; Get-CimInstance Win32_DiskDrive | Select-Object Model, Size, Status | Format-List | Out-String; Write-Output '--------------------------------------------------------------------------------'; Write-Output '2. O QUE FOI EFETIVAMENTE TESTADO'; Write-Output '--------------------------------------------------------------------------------'; $errs = Get-CimInstance Win32_PnPEntity | Where-Object { $_.ConfigManagerErrorCode -ne 0 }; if ($errs) { Write-Output '[ALERTA] Dispositivos com erro de driver identificados.' } else { Write-Output '[APROVADO] Gerenciador de dispositivos 100%% operacional sem erros.' }; Write-Output '================================================================================'; Write-Output 'Assinatura do Tecnico: ___________________________'; } | Out-File -FilePath $out -Encoding utf8; Write-Host ('Laudo gerado com sucesso em: ' + $out) -ForegroundColor Green } catch { Write-Host ('[ERRO] Falha ao gerar laudo: ' + $_.Exception.Message) -ForegroundColor Red }"
 echo =================================================================
 echo.
 pause

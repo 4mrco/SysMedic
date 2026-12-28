@@ -56,7 +56,7 @@ O SysMedic combina **módulos 100% nativos (Zero Dependências)** com **ferramen
 | **Informações de CPU e Placa** | CPU-Z (`Tools/CPU-Z/`) | CPU-X (AppImage: GUI e NCurses) | **Portátil** |
 | **Benchmark de Disco (I/O)** | CrystalDiskMark (`DiskMark64.exe`)| `scripts/disk-benchmark.sh` / KDiskMark | **Nativo / Portátil** |
 | **Análise de Espaço em Disco** | WizTree (`Tools/WizTree64.exe`) | ncdu (Binário estático stripped) | **Portátil** |
-| **Teste de Estresse do Sistema**| AIDA64 Extreme (`Tools/AIDA64/`) | `scripts/diag-stress.sh` (CPU/RAM/I/O) | **Nativo / Portátil** |
+| **Teste de Estresse do Sistema**| AIDA64 Extreme (`Tools/AIDA64 Extreme/`) | `scripts/diag-stress.sh` (CPU/RAM/I/O) | **Nativo / Portátil** |
 | **Saúde e Desgaste da Bateria** | `powercfg /batteryreport` (HTML/CIM)| `scripts/battery-health.sh` (wear %) | **100% Nativo** |
 | **Scanner de Falhas e Crashes** | Event Log (WHEA, Kernel-Power, BSOD) | `scripts/hw-errors.sh` (MCE, AER, PCIe) | **100% Nativo** |
 | **Integridade de Memória RAM** | Diagnóstico de Memória (mdsched) | `scripts/ram-test.sh` (In-OS bit churn) | **100% Nativo** |

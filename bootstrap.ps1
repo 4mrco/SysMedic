@@ -1,15 +1,27 @@
 ﻿# bootstrap.ps1 — Instalador universal e bootstrapper para o SysMedic (Windows)
 # Uso:
-#   powershell -ExecutionPolicy Bypass -File bootstrap.ps1
+#   powershell -ExecutionPolicy Bypass -File bootstrap.ps1 [-Local] [-TargetDir <caminho>] [-AllowUnverifiedMain]
 # Ou diretamente do GitHub:
 #   irm https://raw.githubusercontent.com/4mrco/SysMedic/main/bootstrap.ps1 | iex
 #
 # Quando executado remotamente, baixa a release mais recente (releases/latest)
-# e verifica o SHA-256 em SHA256SUMS.txt; se nao houver release, usa o branch main.
+# e verifica o SHA-256 em SHA256SUMS.txt; fallback para o branch main exige
+# confirmacao explicita ou -AllowUnverifiedMain.
 # Atualizacoes preservam Tools/ (ferramentas Windows) e Laudos/ (relatorios).
+
+param(
+    [switch]$AllowUnverifiedMain,
+    [string]$TargetDir = "",
+    [switch]$Local
+)
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "Stop"
+
+# Habilitar TLS 1.2 para compatibilidade com PowerShell 5.1 (Win7/8.1/10 antigos)
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 function Say-Info($msg) {
     Write-Host "==> " -ForegroundColor Green -NoNewline
@@ -26,18 +38,103 @@ function Say-Error($msg) {
     Write-Host $msg
 }
 
+function Normalize-ComparePath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+    try {
+        return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    } catch {
+        return $Path.TrimEnd('\', '/')
+    }
+}
+
+function Get-UsbLogicalDrives {
+    $seen = @{}
+    $results = New-Object System.Collections.ArrayList
+
+    # 1) USB HDDs/SSDs/NVMe-USB e pendrives via Storage API (Win8+)
+    try {
+        $usbDisks = Get-Disk -ErrorAction Stop | Where-Object { $_.BusType -eq 'USB' }
+        foreach ($disk in $usbDisks) {
+            $parts = Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue
+            foreach ($part in $parts) {
+                $vol = Get-Volume -Partition $part -ErrorAction SilentlyContinue
+                if ($vol -and $vol.DriveLetter) {
+                    $devId = ($vol.DriveLetter.ToString().ToUpperInvariant() + ":")
+                    if (-not $seen.ContainsKey($devId)) {
+                        $seen[$devId] = $true
+                        $ld = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $devId + "'") -ErrorAction SilentlyContinue
+                        $vName = if ($ld -and $ld.VolumeName) { $ld.VolumeName } elseif ($vol.FileSystemLabel) { $vol.FileSystemLabel } else { "Sem Nome" }
+                        $freeBytes = if ($ld) { $ld.FreeSpace } else { $vol.SizeRemaining }
+                        [void]$results.Add([PSCustomObject]@{
+                            DeviceID   = $devId
+                            VolumeName = $vName
+                            FreeSpace  = [double]$freeBytes
+                        })
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    # 2) Fallback WMI para unidades removiveis (DriveType=2)
+    try {
+        $rem = Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DriveType -eq 2 }
+        foreach ($d in $rem) {
+            if (-not $seen.ContainsKey($d.DeviceID)) {
+                $seen[$d.DeviceID] = $true
+                [void]$results.Add([PSCustomObject]@{
+                    DeviceID   = $d.DeviceID
+                    VolumeName = if ($d.VolumeName) { $d.VolumeName } else { "Sem Nome" }
+                    FreeSpace  = [double]$d.FreeSpace
+                })
+            }
+        }
+    } catch {}
+
+    return $results
+}
+
 function Copy-TreeContents {
     param(
         [string]$Source,
-        [string]$Destination
+        [string]$Destination,
+        [string[]]$ExcludeNames = @("__pycache__")
     )
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
     Get-ChildItem -Path $Source -Force | ForEach-Object {
+        if ($ExcludeNames -contains $_.Name) { return }
         $target = Join-Path $Destination $_.Name
         if ($_.PSIsContainer) {
-            Copy-TreeContents -Source $_.FullName -Destination $target
+            Copy-TreeContents -Source $_.FullName -Destination $target -ExcludeNames $ExcludeNames
         } else {
             Copy-Item -Path $_.FullName -Destination $target -Force
+        }
+    }
+}
+
+# Copia arquivos/pastas faltantes de Tools/ sem sobrescrever existentes,
+# garantindo autorreparo de CdiResource e omitindo desinstaladores/licencas locais.
+function Copy-ToolsMissing {
+    param(
+        [string]$Source,
+        [string]$Destination,
+        [bool]$IsRoot = $true
+    )
+    if (-not (Test-Path -LiteralPath $Source)) { return }
+    New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+    Get-ChildItem -LiteralPath $Source -Force | ForEach-Object {
+        $nameLower = $_.Name.ToLowerInvariant()
+        if ($IsRoot -and $nameLower -eq "readme.txt") { return }
+        if ($nameLower -like "unins000.*" -or $nameLower -eq "pkey.txt" -or $nameLower -eq "aida64.ini") { return }
+
+        $dstItem = Join-Path $Destination $_.Name
+        if ($_.PSIsContainer) {
+            Copy-ToolsMissing -Source $_.FullName -Destination $dstItem -IsRoot $false
+        } else {
+            if (-not (Test-Path -LiteralPath $dstItem)) {
+                Copy-Item -LiteralPath $_.FullName -Destination $dstItem -Force
+            }
         }
     }
 }
@@ -48,7 +145,7 @@ function Sync-Payload {
         [string]$Destination
     )
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-    $excluded = @("Tools", "Laudos", ".git", ".github", "PROJECT_STATE.md")
+    $excluded = @("Tools", "Laudos", ".git", ".github", "PROJECT_STATE.md", "__pycache__")
     Get-ChildItem -Path $Source -Force | Where-Object { $excluded -notcontains $_.Name } | ForEach-Object {
         $target = Join-Path $Destination $_.Name
         if ($_.PSIsContainer) {
@@ -75,74 +172,137 @@ function Sync-Payload {
     }
 }
 
-$SourceDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+function Find-CrystalDiskInfoStatus {
+    param([string]$RootDir)
+    $dirs = New-Object System.Collections.ArrayList
+    [void]$dirs.Add((Join-Path $RootDir "Tools\CrystalDiskInfo"))
+    $cdiRoot = Join-Path $RootDir "Tools\CrystalDiskInfo"
+    if (Test-Path -LiteralPath $cdiRoot) {
+        Get-ChildItem -LiteralPath $cdiRoot -Directory -Filter "CrystalDiskInfo*" -ErrorAction SilentlyContinue | ForEach-Object {
+            [void]$dirs.Add($_.FullName)
+        }
+    }
+    $toolsRoot = Join-Path $RootDir "Tools"
+    if (Test-Path -LiteralPath $toolsRoot) {
+        Get-ChildItem -LiteralPath $toolsRoot -Directory -Filter "CrystalDiskInfo*" -ErrorAction SilentlyContinue | ForEach-Object {
+            [void]$dirs.Add($_.FullName)
+        }
+    }
+    [void]$dirs.Add($toolsRoot)
+
+    $incomplete = $false
+    foreach ($d in $dirs) {
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        $exes = Get-ChildItem -LiteralPath $d -File -Filter "DiskInfo*.exe" -ErrorAction SilentlyContinue
+        if ($exes) {
+            if (Test-Path -LiteralPath (Join-Path $d "CdiResource")) {
+                return "present"
+            }
+            $incomplete = $true
+        }
+    }
+    if ($incomplete) { return "incomplete" }
+    return "missing"
+}
+
+function Find-CrystalDiskMarkPresent {
+    param([string]$RootDir)
+    $dirs = New-Object System.Collections.ArrayList
+    [void]$dirs.Add((Join-Path $RootDir "Tools\CrystalDiskMark"))
+    $toolsRoot = Join-Path $RootDir "Tools"
+    if (Test-Path -LiteralPath $toolsRoot) {
+        Get-ChildItem -LiteralPath $toolsRoot -Directory -Filter "CrystalDiskMark*" -ErrorAction SilentlyContinue | ForEach-Object {
+            [void]$dirs.Add($_.FullName)
+            Get-ChildItem -LiteralPath $_.FullName -Directory -Filter "CrystalDiskMark*" -ErrorAction SilentlyContinue | ForEach-Object {
+                [void]$dirs.Add($_.FullName)
+            }
+        }
+    }
+    foreach ($d in $dirs) {
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        $exes = Get-ChildItem -LiteralPath $d -File -Filter "DiskMark*.exe" -ErrorAction SilentlyContinue
+        if ($exes) { return $true }
+    }
+    return $false
+}
+
+$IsRemoteExecution = [string]::IsNullOrEmpty($PSCommandPath)
+$CurrentDir = (Get-Location).Path
+$SourceDir = if (-not $IsRemoteExecution -and $PSScriptRoot) { $PSScriptRoot } else { "" }
 
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host "  SysMedic — Instalador & Bootstrapper Multiplataforma (Windows)" -ForegroundColor Green
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host ""
 
-# 1. Destino da instalação
-Write-Host "  Escolha onde deseja instalar o SysMedic:"
-Write-Host "    1) No sistema atual (Local: $env:USERPROFILE\SysMedic)"
-Write-Host "    2) Em um Pendrive / Armazenamento Removivel"
-Write-Host "    3) Configurar nesta pasta atual ($SourceDir)"
-Write-Host ""
-$destChoice = Read-Host "  Selecione uma opcao [1-3]"
-if (-not $destChoice) { $destChoice = "1" }
-
-$TargetDir = ""
+$destChoice = ""
 $SelectedDrive = ""
 
-switch ($destChoice) {
-    "1" {
-        $TargetDir = Join-Path $env:USERPROFILE "SysMedic"
-        Say-Info "Instalação local selecionada: $TargetDir"
-    }
-    "2" {
-        Write-Host ""
-        Write-Host "  Procurando armazenamentos removíveis (pendrives)..." -ForegroundColor Yellow
-        $drives = Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -eq 2 }
-        
-        if ($drives) {
-            Write-Host "  Dispositivos removíveis encontrados:"
-            $driveList = @($drives)
-            for ($i = 0; $i -lt $driveList.Count; $i++) {
-                $d = $driveList[$i]
-                $vName = if ($d.VolumeName) { $d.VolumeName } else { "Sem Nome" }
-                $freeGb = [math]::Round($d.FreeSpace / 1GB, 1)
-                Write-Host ("    " + ($i + 1) + ") " + $d.DeviceID + "\ [" + $vName + "] (" + $freeGb + " GB livres)")
-            }
-            Write-Host "    0) Digitar letra da unidade manualmente"
-            $dIdx = Read-Host ("  Escolha a unidade [1-" + $driveList.Count + "]")
-            if ($dIdx -match "^\d+$" -and [int]$dIdx -ge 1 -and [int]$dIdx -le $driveList.Count) {
-                $SelectedDrive = $driveList[[int]$dIdx - 1].DeviceID
-                $TargetDir = Join-Path $SelectedDrive "\SysMedic"
-            }
-        }
+if ($TargetDir) {
+    $destChoice = "3"
+    Say-Info "Destino selecionado via parametro: $TargetDir"
+} elseif ($Local) {
+    $destChoice = "1"
+    $TargetDir = Join-Path $env:USERPROFILE "SysMedic"
+    Say-Info "Instalação local selecionada (-Local): $TargetDir"
+} else {
+    # 1. Destino da instalação
+    Write-Host "  Escolha onde deseja instalar o SysMedic:"
+    Write-Host "    1) No sistema atual (Local: $env:USERPROFILE\SysMedic)"
+    Write-Host "    2) Em um Pendrive / Armazenamento Removivel"
+    Write-Host "    3) Configurar nesta pasta atual ($CurrentDir)"
+    Write-Host ""
+    $destChoice = Read-Host "  Selecione uma opcao [1-3]"
+    if (-not $destChoice) { $destChoice = "1" }
 
-        if (-not $TargetDir) {
-            $customDrive = Read-Host "  Digite a letra da unidade ou caminho (ex: E: ou E:\SysMedic)"
-            if (-not $customDrive) {
-                Say-Error "Caminho não fornecido. Cancelando."
-                exit 1
-            }
-            if ($customDrive.Length -eq 2 -and $customDrive.EndsWith(":")) {
-                $SelectedDrive = $customDrive
-                $TargetDir = Join-Path $customDrive "\SysMedic"
-            } else {
-                $TargetDir = $customDrive
-            }
+    switch ($destChoice) {
+        "1" {
+            $TargetDir = Join-Path $env:USERPROFILE "SysMedic"
+            Say-Info "Instalação local selecionada: $TargetDir"
         }
-        Say-Info "Destino no armazenamento externo: $TargetDir"
-    }
-    "3" {
-        $TargetDir = $SourceDir
-        Say-Info "Configurando no diretório atual: $TargetDir"
-    }
-    Default {
-        Say-Error "Opção inválida. Cancelando."
-        exit 1
+        "2" {
+            Write-Host ""
+            Write-Host "  Procurando armazenamentos removíveis / USB (pendrives e SSDs USB)..." -ForegroundColor Yellow
+            $drives = Get-UsbLogicalDrives
+
+            if ($drives -and $drives.Count -gt 0) {
+                Write-Host "  Dispositivos USB/removíveis encontrados:"
+                for ($i = 0; $i -lt $drives.Count; $i++) {
+                    $d = $drives[$i]
+                    $freeGb = [math]::Round($d.FreeSpace / 1GB, 1)
+                    Write-Host ("    " + ($i + 1) + ") " + $d.DeviceID + "\ [" + $d.VolumeName + "] (" + $freeGb + " GB livres)")
+                }
+                Write-Host "    0) Digitar letra da unidade manualmente"
+                $dIdx = Read-Host ("  Escolha a unidade [1-" + $drives.Count + "]")
+                if ($dIdx -match "^\d+$" -and [int]$dIdx -ge 1 -and [int]$dIdx -le $drives.Count) {
+                    $SelectedDrive = $drives[[int]$dIdx - 1].DeviceID
+                    $TargetDir = Join-Path $SelectedDrive "\SysMedic"
+                }
+            }
+
+            if (-not $TargetDir) {
+                $customDrive = Read-Host "  Digite a letra da unidade ou caminho (ex: E: ou E:\SysMedic)"
+                if (-not $customDrive) {
+                    Say-Error "Caminho não fornecido. Cancelando."
+                    exit 1
+                }
+                if ($customDrive.Length -eq 2 -and $customDrive.EndsWith(":")) {
+                    $SelectedDrive = $customDrive
+                    $TargetDir = Join-Path $customDrive "\SysMedic"
+                } else {
+                    $TargetDir = $customDrive
+                }
+            }
+            Say-Info "Destino no armazenamento externo: $TargetDir"
+        }
+        "3" {
+            $TargetDir = $CurrentDir
+            Say-Info "Configurando no diretório atual: $TargetDir"
+        }
+        Default {
+            Say-Error "Opção inválida. Cancelando."
+            exit 1
+        }
     }
 }
 
@@ -153,12 +313,15 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "Tools-Linux\scr
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "Tools-Linux\tools") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "Tools-Linux\tui") | Out-Null
 
+$NormSource = Normalize-ComparePath $SourceDir
+$NormTarget = Normalize-ComparePath $TargetDir
+
 # 2. Copiar ou baixar os arquivos base do repositório
 Say-Info "Configurando arquivos principais do SysMedic..."
 
-$localMenu = Join-Path $SourceDir "menu.bat"
-if (Test-Path $localMenu) {
-    if ($SourceDir -ne $TargetDir) {
+$hasLocalRepo = (-not $IsRemoteExecution) -and $SourceDir -and (Test-Path (Join-Path $SourceDir "menu.bat"))
+if ($hasLocalRepo) {
+    if ($NormSource -ine $NormTarget) {
         Say-Info "Copiando arquivos a partir da origem local: $SourceDir"
         $filesToCopy = @("menu.bat", "menu.sh", "Diagnostico.desktop", "README.md", "bootstrap.bat", "bootstrap.ps1", "bootstrap.sh", ".gitignore")
         foreach ($f in $filesToCopy) {
@@ -168,10 +331,10 @@ if (Test-Path $localMenu) {
             }
         }
 
-        # Copiar Tools-Linux
+        # Copiar Tools-Linux (excluindo __pycache__)
         $srcLinux = Join-Path $SourceDir "Tools-Linux"
         if (Test-Path $srcLinux) {
-            Copy-Item -Path (Join-Path $srcLinux "*") -Destination (Join-Path $TargetDir "Tools-Linux") -Recurse -Force
+            Copy-TreeContents -Source $srcLinux -Destination (Join-Path $TargetDir "Tools-Linux")
         }
 
         # Copiar READMEs padrao sem sobrescrever os existentes
@@ -186,16 +349,11 @@ if (Test-Path $localMenu) {
             Copy-Item -Path $srcLaudosReadme -Destination $dstLaudosReadme -Force
         }
 
-        # Reaproveitar ferramentas locais existentes em Tools
+        # Reaproveitar ferramentas locais existentes em Tools (com autorreparo de CdiResource)
         $srcTools = Join-Path $SourceDir "Tools"
         if (Test-Path $srcTools) {
             Say-Info "Verificando ferramentas Windows na pasta de origem..."
-            Get-ChildItem -Path $srcTools -Exclude "README.txt" | ForEach-Object {
-                $destItem = Join-Path $TargetDir ("Tools\" + $_.Name)
-                if (-not (Test-Path $destItem)) {
-                    Copy-Item -Path $_.FullName -Destination $destItem -Recurse -Force
-                }
-            }
+            Copy-ToolsMissing -Source $srcTools -Destination (Join-Path $TargetDir "Tools") -IsRoot $true
         }
     } else {
         Say-Info "Configurando diretamente na pasta do repositório: $TargetDir"
@@ -241,7 +399,6 @@ if (Test-Path $localMenu) {
                 Say-Error "Falha na verificacao SHA-256 de $zipName!"
                 Say-Error ("  Esperado: " + $expectedHash)
                 Say-Error ("  Obtido:   " + $actualHash)
-                Remove-Item -Path $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
                 exit 1
             }
             Say-Info "SHA-256 verificado com sucesso: $zipName"
@@ -254,8 +411,20 @@ if (Test-Path $localMenu) {
                 $payloadDir = $releaseExtract
             }
         } else {
-            # 2) Fallback para o archive do branch main
-            Say-Warn "Usando fallback para o branch main (sem verificacao SHA-256)."
+            # 2) Fallback para o archive do branch main apenas com autorizacao explicita
+            $useMain = $AllowUnverifiedMain -or ($env:SYSMEDIC_ALLOW_UNVERIFIED_MAIN -eq "1")
+            if (-not $useMain) {
+                $ans = Read-Host "  Release verificada indisponivel. Baixar branch main SEM verificacao SHA-256? [s/N]"
+                if ($ans -match '^(s|sim|y|yes)$') {
+                    $useMain = $true
+                }
+            }
+            if (-not $useMain) {
+                Say-Error "Instalacao abortada: release verificada indisponivel. Use -AllowUnverifiedMain para prosseguir sem SHA-256."
+                exit 1
+            }
+
+            Say-Warn "Baixando branch main (sem verificacao SHA-256)."
             $mainZip = Join-Path $tmpRoot "sysmedic_main.zip"
             $mainExtract = Join-Path $tmpRoot "sysmedic_extract"
             $repoZipUrl = "https://github.com/$repo/archive/refs/heads/main.zip"
@@ -315,35 +484,36 @@ Write-Host "      - Emissor de Laudo Técnico Formal (Laudos\)               : [
 Write-Host ""
 
 Write-Host "  [2] Utilitários Gráficos Opcionais (Windows):"
-$toolsCheck = @(
-    @{ Name = "CPU-Z (Processador e Placa-mãe)"; Path = "Tools\CPU-Z\cpuz.exe" },
-    @{ Name = "HWMonitor (Temperaturas e Voltagens)"; Path = "Tools\HWMonitor\HWMonitor.exe" },
-    @{ Name = "CrystalDiskInfo (Saúde S.M.A.R.T. de Discos)"; Path = "Tools\CrystalDiskInfo\DiskInfo64.exe"; AltPath = "Tools\DiskInfo64.exe"; RequireDir = "CdiResource" },
-    @{ Name = "CrystalDiskMark (Benchmark de Armazenamento)"; Path = "Tools\CrystalDiskMark8\DiskMark64.exe" },
-    @{ Name = "WizTree (Análise de Espaço em Disco MFT)"; Path = "Tools\WizTree64.exe" },
-    @{ Name = "AIDA64 Extreme (Diagnóstico e Stress)"; Path = "Tools\AIDA64 Extreme\aida64.exe" }
-)
 
-foreach ($t in $toolsCheck) {
-    $fullPath = Join-Path $TargetDir $t.Path
-    if (-not (Test-Path $fullPath) -and $t.AltPath) {
-        $altFull = Join-Path $TargetDir $t.AltPath
-        if (Test-Path $altFull) { $fullPath = $altFull }
-    }
-    if (Test-Path $fullPath) {
-        $parentDir = Split-Path -Parent $fullPath
-        if ($t.RequireDir -and -not (Test-Path (Join-Path $parentDir $t.RequireDir))) {
-            Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
-            Write-Host ("[INCOMPLETO: FALTA " + $t.RequireDir + "]") -ForegroundColor Yellow
-        } else {
-            Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
-            Write-Host "[PRESENTE]" -ForegroundColor Green
-        }
-    } else {
-        Write-Host ("      - " + $t.Name.PadRight(46) + ": ") -NoNewline
-        Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow
-    }
+$cpuzPresent = (Test-Path (Join-Path $TargetDir "Tools\CPU-Z\cpuz.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\CPU-Z\cpuz_x64.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\CPU-Z\cpuz_x32.exe"))
+Write-Host ("      - " + "CPU-Z (Processador e Placa-mãe)".PadRight(46) + ": ") -NoNewline
+if ($cpuzPresent) { Write-Host "[PRESENTE]" -ForegroundColor Green } else { Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow }
+
+$hwmPresent = (Test-Path (Join-Path $TargetDir "Tools\HWMonitor\HWMonitor.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\HWMonitor\HWMonitor_x64.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\HWMonitor\HWMonitor_x32.exe"))
+Write-Host ("      - " + "HWMonitor (Temperaturas e Voltagens)".PadRight(46) + ": ") -NoNewline
+if ($hwmPresent) { Write-Host "[PRESENTE]" -ForegroundColor Green } else { Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow }
+
+$cdiStatus = Find-CrystalDiskInfoStatus -RootDir $TargetDir
+Write-Host ("      - " + "CrystalDiskInfo (Saúde S.M.A.R.T. de Discos)".PadRight(46) + ": ") -NoNewline
+if ($cdiStatus -eq "present") {
+    Write-Host "[PRESENTE]" -ForegroundColor Green
+} elseif ($cdiStatus -eq "incomplete") {
+    Write-Host "[INCOMPLETO: FALTA CdiResource]" -ForegroundColor Yellow
+} else {
+    Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow
 }
+
+$cdmPresent = Find-CrystalDiskMarkPresent -RootDir $TargetDir
+Write-Host ("      - " + "CrystalDiskMark (Benchmark de Armazenamento)".PadRight(46) + ": ") -NoNewline
+if ($cdmPresent) { Write-Host "[PRESENTE]" -ForegroundColor Green } else { Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow }
+
+$wizPresent = (Test-Path (Join-Path $TargetDir "Tools\WizTree64.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\WizTree.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\WizTree\WizTree64.exe"))
+Write-Host ("      - " + "WizTree (Análise de Espaço em Disco MFT)".PadRight(46) + ": ") -NoNewline
+if ($wizPresent) { Write-Host "[PRESENTE]" -ForegroundColor Green } else { Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow }
+
+$aidaPresent = (Test-Path (Join-Path $TargetDir "Tools\AIDA64 Extreme\aida64.exe")) -or (Test-Path (Join-Path $TargetDir "Tools\AIDA64\aida64.exe"))
+Write-Host ("      - " + "AIDA64 Extreme (Diagnóstico e Stress)".PadRight(46) + ": ") -NoNewline
+if ($aidaPresent) { Write-Host "[PRESENTE]" -ForegroundColor Green } else { Write-Host "[OPCIONAL / CONSULTE Tools\README.txt]" -ForegroundColor Yellow }
 
 Write-Host ""
 Write-Host "=================================================================" -ForegroundColor Cyan

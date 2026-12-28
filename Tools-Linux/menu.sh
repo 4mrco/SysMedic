@@ -12,6 +12,39 @@ if [ -t 0 ] && [ -t 1 ] && command -v python3 >/dev/null 2>&1; then
   exec python3 "$BASE/tui/modern_menu.py" "$BASE"
 fi
 
+# Mantém o menu vivo caso o usuário pressione Ctrl+C dentro de um diagnóstico filho
+# (usa ':' em vez de '' para permitir restaurar SIGINT nos processos filhos)
+trap ':' INT
+
+run_item() {
+  local rc=0
+  ( trap - INT; "$@" ) || rc=$?
+  if [ "$rc" -eq 130 ]; then
+    echo
+    echo "  [AVISO] Operação interrompida pelo usuário (Ctrl+C)."
+    pause_prompt || true
+  elif [ "$rc" -ne 0 ]; then
+    echo
+    echo "  [AVISO] O comando encerrou com código de erro ($rc)."
+    pause_prompt || true
+  fi
+  return 0
+}
+
+run_item_and_pause() {
+  local rc=0
+  ( trap - INT; "$@" ) || rc=$?
+  if [ "$rc" -eq 130 ]; then
+    echo
+    echo "  [AVISO] Operação interrompida pelo usuário (Ctrl+C)."
+  elif [ "$rc" -ne 0 ]; then
+    echo
+    echo "  [AVISO] O comando encerrou com código de erro ($rc)."
+  fi
+  pause_prompt || true
+  return 0
+}
+
 # Fallback: Plain text menu (for minimal shells, no Python, or non-TTY)
 while true; do
   clear 2>/dev/null || true
@@ -39,70 +72,76 @@ while true; do
 =================================================================
 EOF
   printf '  Escolha uma opção [0-14] > '
-  read -r choice || break
+  rc=0
+  read -r choice || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -gt 128 ]; then
+      echo
+      continue
+    fi
+    break
+  fi
 
   case "$choice" in
     1)
-      bash "$BASE/scripts/diag-info.sh"
+      run_item bash "$BASE/scripts/diag-info.sh"
       ;;
     2)
       printf '  Monitoramento contínuo em tempo real? (y/n) [n] > '
-      read -r live
+      read -r live || live="n"
       if [ "$live" = "y" ] || [ "$live" = "Y" ]; then
-        bash "$BASE/scripts/hwmon.sh" -w
+        run_item bash "$BASE/scripts/hwmon.sh" -w
       else
-        bash "$BASE/scripts/hwmon.sh"
+        run_item bash "$BASE/scripts/hwmon.sh"
       fi
       ;;
     3)
-      bash "$BASE/scripts/smartctl-disk.sh"
+      run_item bash "$BASE/scripts/smartctl-disk.sh"
       ;;
     4)
-      bash "$BASE/tools/CPU-X/run.sh"
-      pause_prompt
+      run_item_and_pause bash "$BASE/tools/CPU-X/run.sh"
       ;;
     5)
       printf '  1) Benchmark no Terminal (CLI)    2) KDiskMark Gráfico\n  Escolha o modo [1] > '
-      read -r bmode
+      read -r bmode || bmode="1"
       if [ "$bmode" = "2" ]; then
-        bash "$BASE/tools/KDiskMark/run.sh" || true
+        run_item_and_pause bash "$BASE/tools/KDiskMark/run.sh"
       else
-        bash "$BASE/scripts/disk-benchmark.sh" "."
+        run_item bash "$BASE/scripts/disk-benchmark.sh"
       fi
       ;;
     6)
       printf '  Diretório para escanear [.]: '
-      read -r p
-      bash "$BASE/tools/ncdu/run.sh" "${p:-.}"
+      read -r p || p="."
+      run_item_and_pause bash "$BASE/tools/ncdu/run.sh" "${p:-.}"
       ;;
     7)
-      bash "$BASE/scripts/diag-stress.sh"
+      run_item bash "$BASE/scripts/diag-stress.sh"
       ;;
     8)
-      bash "$BASE/scripts/ram-test.sh"
+      run_item bash "$BASE/scripts/ram-test.sh"
       ;;
     9)
-      bash "$BASE/scripts/battery-health.sh"
+      run_item bash "$BASE/scripts/battery-health.sh"
       ;;
     10)
-      bash "$BASE/scripts/hw-errors.sh"
+      run_item bash "$BASE/scripts/hw-errors.sh"
       ;;
     11)
-      bash "$BASE/scripts/net-diag.sh"
+      run_item bash "$BASE/scripts/net-diag.sh"
       ;;
     12)
-      bash "$BASE/scripts/driver-check.sh"
+      run_item bash "$BASE/scripts/driver-check.sh"
       ;;
     13)
-      bash "$BASE/scripts/export-report.sh"
+      run_item bash "$BASE/scripts/export-report.sh"
       ;;
     14)
       if [ -f "$BASE/../bootstrap.sh" ]; then
-        bash "$BASE/../bootstrap.sh"
+        run_item_and_pause bash "$BASE/../bootstrap.sh"
       else
-        bash "$BASE/setup.sh"
+        run_item_and_pause bash "$BASE/setup.sh"
       fi
-      pause_prompt
       ;;
     0|q|Q|exit)
       echo "Encerrando SysMedic."

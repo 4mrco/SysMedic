@@ -3,8 +3,8 @@ Version=1.0
 Type=Application
 Name=SysMedic — Diagnóstico de Hardware (Linux)
 Comment=Iniciar toolkit de diagnóstico SysMedic
-Exec=bash -c 'DIR="$(dirname "%k")"; cd "$DIR" && bash menu.sh'
+Exec=bash -c "p=\\"\\$1\\"; case \\"\\$p\\" in file://*) p=\\"\\${p#file://localhost}\\"; p=\\"\\${p#file://}\\"; p=\\"\\${p//%%/\\\\\\\\x}\\"; printf -v p \\"%%b\\" \\"\\$p\\" ;; esac; if [ -n \\"\\$p\\" ]; then cd -- \\"\\$(dirname -- \\"\\$p\\")\\" || exit 1; fi; exec bash ./menu.sh" _ %k
 Icon=utilities-system-monitor
 Terminal=true
-Categories=System;Utility;
+Categories=System;Monitor;
 StartupNotify=true
