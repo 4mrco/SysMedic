@@ -164,7 +164,27 @@ fi
 echo "3;fio-3.36;seq_write;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;102400;0"
 echo "3;fio-3.36;seq_read;0;0;0;204800;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0"
 EOF
-chmod +x "$MOCK_M03/fio"
+cat > "$MOCK_M03/findmnt" <<EOF
+#!/usr/bin/env bash
+# Simula volume distinto para TARGET_M03 em runners onde /tmp e o repo dividem '/'
+target=""
+for arg in "\$@"; do target="\$arg"; done
+case "\$target" in
+  "$TARGET_M03"*) echo "/mnt/mock_target" ;;
+  *) echo "/" ;;
+esac
+EOF
+cat > "$MOCK_M03/df" <<EOF
+#!/usr/bin/env bash
+target=""
+for arg in "\$@"; do target="\$arg"; done
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+case "\$target" in
+  "$TARGET_M03"*) echo "/dev/mock_target 1000000 100000 900000 10% /mnt/mock_target" ;;
+  *) echo "/dev/mock_root 1000000 100000 900000 10% /" ;;
+esac
+EOF
+chmod +x "$MOCK_M03/fio" "$MOCK_M03/findmnt" "$MOCK_M03/df"
 
 BENCH_OUT="$(PATH="$MOCK_M03:$PATH" bash "$ROOT/Tools-Linux/scripts/disk-benchmark.sh" "$TARGET_M03" 2>&1 </dev/null)"
 if printf '%s\n' "$BENCH_OUT" | grep -q 'O_DIRECT não suportado' \
